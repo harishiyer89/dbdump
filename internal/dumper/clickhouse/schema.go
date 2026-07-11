@@ -1,0 +1,82 @@
+package clickhouse
+
+import (
+	"fmt"
+	"io"
+	"sort"
+	"strings"
+)
+
+// writeDropViewsPreamble drops every View and MaterializedView in entities
+// up front, before any table is touched.
+//
+// Without this, a materialized view left over from a previous load of this
+// same dump (or any destination that already has these objects) stays live
+// while its dependency-ordered source table is recreated and repopulated
+// later in the file. That source table's INSERT statements would fire the
+// still-existing MV's trigger, forwarding rows into its target on top of
+// the target's own explicitly dumped data -- silently duplicating rows.
+// Dropping every view/MV before any data loads at all closes that window
+// regardless of what the destination looked like beforehand.
+func writeDropViewsPreamble(w io.Writer, database string, entities []*entity) {
+	var names []string
+	for _, e := range entities {
+		if e.Engine == "View" || e.Engine == "MaterializedView" {
+			names = append(names, e.Name)
+		}
+	}
+	if len(names) == 0 {
+		return
+	}
+	sort.Strings(names)
+
+	fmt.Fprintf(w, "-- ----------------------------\n")
+	fmt.Fprintf(w, "-- Drop existing views/materialized views first so none are left running\n")
+	fmt.Fprintf(w, "-- to double-populate their targets while source tables are reloaded below.\n")
+	fmt.Fprintf(w, "-- ----------------------------\n")
+	for _, name := range names {
+		// Views and materialized views are dropped with DROP TABLE (same
+		// as writeSchema uses per-entity below) -- ClickHouse doesn't
+		// require DROP VIEW for them.
+		fmt.Fprintf(w, "DROP TABLE IF EXISTS %s.%s;\n", quoteIdent(database), quoteIdent(name))
+	}
+	fmt.Fprintln(w)
+}
+
+// writeSchema emits the DROP + CREATE statements for a single entity.
+func writeSchema(w io.Writer, e *entity) error {
+	fmt.Fprintf(w, "-- ----------------------------\n")
+	fmt.Fprintf(w, "-- %s: %s.%s (%s)\n", entityLabel(e), e.Database, e.Name, e.Engine)
+	fmt.Fprintf(w, "-- ----------------------------\n")
+
+	dropKind := "TABLE"
+	if e.isDictionary() {
+		dropKind = "DICTIONARY"
+	}
+	fmt.Fprintf(w, "DROP %s IF EXISTS %s.%s;\n", dropKind, quoteIdent(e.Database), quoteIdent(e.Name))
+
+	stmt := strings.TrimSpace(e.CreateQuery)
+	stmt = strings.TrimSuffix(stmt, ";")
+	fmt.Fprintf(w, "%s;\n\n", stmt)
+
+	return nil
+}
+
+func entityLabel(e *entity) string {
+	switch e.Engine {
+	case "View":
+		return "View"
+	case "MaterializedView":
+		return "Materialized View"
+	case "Dictionary":
+		return "Dictionary"
+	case "Distributed":
+		return "Distributed Table"
+	default:
+		return "Table"
+	}
+}
+
+func quoteIdent(name string) string {
+	return "`" + strings.ReplaceAll(name, "`", "``") + "`"
+}

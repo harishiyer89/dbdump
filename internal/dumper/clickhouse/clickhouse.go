@@ -1,0 +1,153 @@
+// Package clickhouse implements dumper.Dumper for ClickHouse using the
+// native TCP protocol.
+package clickhouse
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"time"
+
+	ch "github.com/ClickHouse/clickhouse-go/v2"
+	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
+
+	"github.com/littlebitlabs/dbdump/internal/config"
+	"github.com/littlebitlabs/dbdump/internal/dumper"
+)
+
+func init() {
+	dumper.Register(config.ClickHouse, New)
+}
+
+// Dumper is the ClickHouse backend for dumper.Dumper.
+type Dumper struct {
+	conn driver.Conn
+}
+
+// New constructs an unconnected ClickHouse Dumper.
+func New() dumper.Dumper { return &Dumper{} }
+
+// Connect opens a native-protocol connection to ClickHouse.
+func (d *Dumper) Connect(ctx context.Context, cfg *config.Config) error {
+	conn, err := ch.Open(&ch.Options{
+		Addr: []string{fmt.Sprintf("%s:%d", cfg.Hostname, cfg.Port)},
+		Auth: ch.Auth{
+			Database: cfg.Database,
+			Username: cfg.Username,
+			Password: cfg.Password,
+		},
+		DialTimeout: 10 * time.Second,
+	})
+	if err != nil {
+		return fmt.Errorf("clickhouse: open connection: %w", err)
+	}
+
+	pingCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := conn.Ping(pingCtx); err != nil {
+		_ = conn.Close()
+		return fmt.Errorf("clickhouse: ping %s:%d: %w", cfg.Hostname, cfg.Port, err)
+	}
+
+	d.conn = conn
+	return nil
+}
+
+// Close releases the underlying connection.
+func (d *Dumper) Close() error {
+	if d.conn == nil {
+		return nil
+	}
+	return d.conn.Close()
+}
+
+// Dump writes a dependency-ordered schema (and, unless cfg.SchemaOnly,
+// data) dump of cfg.Database to w.
+func (d *Dumper) Dump(ctx context.Context, w io.Writer, cfg *config.Config) error {
+	if d.conn == nil {
+		return fmt.Errorf("clickhouse: not connected")
+	}
+
+	entities, err := introspect(ctx, d.conn, cfg.Database)
+	if err != nil {
+		return fmt.Errorf("clickhouse: introspect database %q: %w", cfg.Database, err)
+	}
+	if len(entities) == 0 {
+		fmt.Fprintf(w, "-- database %q has no tables, views, or dictionaries\n", cfg.Database)
+		return nil
+	}
+
+	ordered, cyclic := topoSort(entities)
+
+	fmt.Fprintf(w, "-- dbdump: ClickHouse dump of database %q\n", cfg.Database)
+	fmt.Fprintf(w, "-- generated: %s\n", time.Now().Format(time.RFC3339))
+	fmt.Fprintf(w, "-- entities: %d\n", len(ordered))
+	if cfg.SchemaOnly {
+		fmt.Fprintf(w, "-- mode: schema-only\n")
+	}
+	if len(cyclic) > 0 {
+		fmt.Fprintf(w, "-- warning: dependency cycle detected among: %v (order falls back to alphabetical for these)\n", cyclic)
+	}
+	if !cfg.DumpMVData && !cfg.SchemaOnly {
+		fmt.Fprintf(w, "-- mode: materialized view data is repopulated live via triggers, not\n")
+		fmt.Fprintf(w, "-- explicitly dumped (see --dump-mv-data in the README). All schema is\n")
+		fmt.Fprintf(w, "-- written before any data, so every view/MV exists before its source\n")
+		fmt.Fprintf(w, "-- table's data streams in below.\n")
+	}
+	fmt.Fprintln(w)
+
+	if !cfg.SchemaOnly {
+		writeDropViewsPreamble(w, cfg.Database, ordered)
+	}
+
+	if cfg.SchemaOnly {
+		for _, e := range ordered {
+			if err := writeSchema(w, e); err != nil {
+				return fmt.Errorf("clickhouse: write schema for %s: %w", e.Name, err)
+			}
+		}
+		return nil
+	}
+
+	mvTargets := mvTargetSet(ordered)
+
+	if cfg.DumpMVData {
+		// Exact-snapshot mode: each entity's schema is immediately
+		// followed by its own data, matching the dependency order
+		// (source tables before the views/MVs that read from them).
+		for _, e := range ordered {
+			if err := writeSchema(w, e); err != nil {
+				return fmt.Errorf("clickhouse: write schema for %s: %w", e.Name, err)
+			}
+			if !shouldDumpData(e, cfg.DumpMVData, mvTargets) {
+				continue
+			}
+			if err := writeData(ctx, d.conn, w, e, cfg); err != nil {
+				return fmt.Errorf("clickhouse: write data for %s: %w", e.Name, err)
+			}
+		}
+		return nil
+	}
+
+	// Trigger-repopulation mode: write every CREATE statement first, then
+	// every INSERT, so materialized views already exist by the time any
+	// source table's data loads.
+	for _, e := range ordered {
+		if err := writeSchema(w, e); err != nil {
+			return fmt.Errorf("clickhouse: write schema for %s: %w", e.Name, err)
+		}
+	}
+	fmt.Fprintf(w, "-- ----------------------------\n")
+	fmt.Fprintf(w, "-- Data\n")
+	fmt.Fprintf(w, "-- ----------------------------\n\n")
+	for _, e := range ordered {
+		if !shouldDumpData(e, cfg.DumpMVData, mvTargets) {
+			continue
+		}
+		if err := writeData(ctx, d.conn, w, e, cfg); err != nil {
+			return fmt.Errorf("clickhouse: write data for %s: %w", e.Name, err)
+		}
+	}
+
+	return nil
+}

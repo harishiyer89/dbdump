@@ -1,0 +1,195 @@
+# dbdump
+
+A dependency-ordered database dump utility. Connects to a database, introspects
+its schema, and writes a single `.sql` file containing `CREATE` statements
+(and, unless `-so`/`--schema-only` is set, `INSERT` statements) ordered so
+that every table is created before any view or materialized view that
+depends on it.
+
+Currently implemented: **ClickHouse** (native TCP protocol). Postgres and
+MySQL are wired into the CLI and backend registry but not yet implemented.
+
+## Usage
+
+```
+dbdump -db=<database> -un=<username> -pw=<password> [options]
+```
+
+Long-form flags take two dashes (`--database`); short aliases take one
+(`-db`). Both `-flag` and `--flag` work for any flag in Go's `flag`
+package -- the single/double distinction here is just the documented style,
+matching the convention most CLIs use to visually separate long names from
+short aliases.
+
+## Flags
+
+| Flag | Alias | Description |
+|---|---|---|
+| `--database` | `-db` | Name of the database to dump (required) |
+| `--username` | `-un` | Username to connect with (required) |
+| `--password` | `-pw` | Password to connect with |
+| `--hostname` | `-hn` | Host/IP of the database server (default `localhost`) |
+| `--port-number` | `-pn` | Port to connect on (default `9000` for ClickHouse, `5432` for Postgres, `3306` for MySQL) |
+| `--database-type` | `-dt` | `clickhouse` \| `postgres` \| `mysql` (default `clickhouse`) |
+| `--schema-only` | `-so` | Dump only `CREATE` statements, no data |
+| `--split-insert` | `-si` | Group row data into multi-row `INSERT` statements |
+| `--split-insert-size` | `-sis` | Rows per multi-row `INSERT` (default 100; passing this implies `--split-insert`) |
+| `--data-compact` | `-dc` | `true` = compact/machine-friendly single-line INSERTs, `false` = pretty/human-readable, one row per line (default `true`) |
+| `--dump-mv-data` | `-dmvd` | Dump an explicit data snapshot for materialized views (default `false` -- see below) |
+| `--compress` | `-c` | Compress the output as it's written: `none`, `gzip`, `zip` (default `none`) |
+| `--output` | `-o` | Output file path (default `<database>_<timestamp>.sql`, with `.gz`/`.zip` appended automatically when `--compress` is set) |
+
+## Example
+
+```sh
+dbdump -db=analytics -un=default -pw=secret -hn=10.0.0.5 -pn=9000 \
+  -si -sis=200 -dc=false -c=gzip -o=analytics_dump.sql
+```
+
+## How dependency ordering works (ClickHouse)
+
+ClickHouse's `system.tables.dependencies_table` column only tracks one
+relationship (a materialized view's read dependency on its source table),
+and even then only in the reverse direction of what's needed for ordering.
+It does **not** track a materialized view's `TO`-target or a plain view's
+source tables at all. `dbdump` builds a complete dependency graph by
+combining that column (reversed) with best-effort parsing of each object's
+DDL (`FROM`/`JOIN` clauses, `TO` targets, `Distributed` engine arguments,
+and `Dictionary` `SOURCE(CLICKHOUSE(...))` clauses), then topologically
+sorts the result. Any dependency cycle falls back to alphabetical order for
+the affected objects, with a warning comment in the output file.
+
+## Materialized view data: `--dump-mv-data`
+
+This is the setting most likely to bite you, so it gets its own section.
+
+A materialized view's "data" is really just the table it writes into --
+either an explicit `TO <table>` target, or (if no `TO` clause) an internal
+table ClickHouse manages for it. Either way, that data can be reproduced
+two different ways on replay, and they are **not both safe at once**:
+
+1. **Dump it explicitly** (`-dmvd` / `--dump-mv-data`): the target table's
+   own data is written out as `INSERT` statements, same as any other
+   table, giving an exact point-in-time snapshot.
+2. **Let the trigger repopulate it**: create the materialized view first,
+   then insert the source table's data -- ClickHouse's own MV trigger
+   fires on each insert and writes the transformed rows into the target,
+   live, during replay.
+
+If both happen for the same rows, you get duplicates: the explicit
+snapshot plus whatever the trigger re-adds on top of it. Which one
+actually happens depends on how the destination is loaded relative to when
+the materialized view exists there -- and that is DBA/tooling practice we
+don't control. Most DBA workflows (and most schema-migration tools) create
+structure first and load data second, splitting a dump into two phases by
+statement type; a fair number just run the file top to bottom. Both are
+common, and dumping MV data unconditionally breaks one of them.
+
+**`--dump-mv-data=false` (default):** no materialized view's own data is
+dumped, and neither is the data of any table that's an explicit
+`TO`-target of one. To make that safe, `dbdump` also restructures the file
+itself: every `CREATE`/`DROP` statement for every object comes first,
+*then* every `INSERT` statement follows. That way even a plain top-to-bottom
+replay has every materialized view already in place before any source
+table's data loads, so the trigger does the repopulating -- correctly,
+exactly once, matching how the majority of DBAs load a dump in practice
+(structure, then data).
+
+**`--dump-mv-data=true`:** the file keeps the original interleaved
+structure (each entity's schema immediately followed by its own data, in
+dependency order -- source tables before the views/MVs that read from
+them), and every materialized view's target gets an explicit, deduplicated
+data dump. This is the one to reach for if:
+- the materialized view's query joins multiple source tables (a live
+  trigger only fires on inserts to the table named in `FROM`; any `JOIN`ed
+  table is looked up at *whatever state it's in* at trigger time, which can
+  silently diverge from the original snapshot depending on load order), or
+- the materialized view's query uses non-deterministic expressions
+  (`now()`, `rand()`, etc.), which would compute different values on
+  replay than what's actually stored today, or
+- you know your replay process runs the file top to bottom, unmodified,
+  and you want an exact snapshot rather than a live recomputation.
+
+Regardless of this setting, every View and MaterializedView in the
+database is always dropped in an upfront preamble before any table is
+touched, so a destination that already has these objects defined (e.g.
+re-running a dump against a previously-loaded database) can't leave an old
+trigger running during the reload.
+
+## Data dump semantics (ClickHouse)
+
+- Plain `View`s have no storage of their own and are never dumped with data.
+- `Distributed`, `Dictionary`, `Merge`, `Buffer`, streaming engines
+  (Kafka/RabbitMQ/NATS/S3Queue), and similar source/passthrough engines are
+  schema-only; their data lives elsewhere.
+- A `MaterializedView` without a `TO` clause owns an internal
+  `.inner_id.<uuid>` table that is recreated with a fresh UUID every time
+  the view's `CREATE` statement runs, so that internal table is excluded
+  from the dump entirely. When `--dump-mv-data=true`, its data is dumped
+  through the view's own name instead (`INSERT INTO db.mv_name ...`, which
+  ClickHouse routes to whatever internal storage is currently attached).
+
+## Compressed output: `--compress`
+
+`--compress=gzip` or `--compress=zip` wraps the output file in a streaming
+compressor: SQL text is compressed incrementally as `dbdump` generates it
+(each `Write` call flows straight through gzip's DEFLATE stream or the
+zip entry's DEFLATE stream), not buffered in full and compressed as a
+separate pass afterward. Both formats produce standard, valid archives --
+verifiable with `gzip -t` / `unzip -t`, and openable with `gunzip`, `unzip`,
+7-Zip, WinRAR, or your OS's built-in archive tool.
+
+If `--output` doesn't already end in the right extension, it's appended
+automatically (`.gz` for gzip, `.zip` for zip). Note that the zip format's
+central directory (its file index) is inherently written at `Close()` time
+regardless of streaming -- that's a property of the zip container format
+itself, not a sign that compression was deferred to the end; the actual
+per-chunk compression work happens as data streams in.
+
+## Known limitations
+
+- Named `Tuple` columns are formatted from a Go map, so element order in
+  the emitted literal is not guaranteed to match the tuple's declared field
+  order. Unnamed tuples and arrays are unaffected.
+- Cross-database dependencies (e.g. a dictionary sourced from a different
+  database) are not resolved; only relationships within the dumped
+  database are ordered.
+- With `--dump-mv-data=false` (default), a materialized view whose query
+  joins multiple source tables can produce results that diverge from the
+  original snapshot, depending on the relative load order of those tables
+  during replay (see the `--dump-mv-data` section above). Use
+  `--dump-mv-data=true` for databases with join-based materialized views.
+
+## Development
+
+```sh
+go build ./...
+go vet ./...
+go test ./...
+```
+
+## Building release binaries
+
+`scripts/build.sh` cross-compiles for macOS, Linux, and Windows on both
+amd64 and arm64, embedding version/commit/date via `-ldflags`.
+
+```sh
+make build            # host OS/arch only, into ./dist
+make build-all         # all 6 platform/arch combos, into ./dist
+make build-archives    # all platforms, packaged as .tar.gz/.zip + checksums.txt
+make clean              # remove ./dist
+```
+
+Or call the script directly for more control:
+
+```sh
+scripts/build.sh --local              # host only
+scripts/build.sh                      # all platforms
+scripts/build.sh --archive            # all platforms, packaged
+scripts/build.sh --clean --archive    # wipe dist/ first
+VERSION=v1.2.3 scripts/build.sh       # pin the embedded version string
+```
+
+Every run writes `dist/checksums.txt` (sha256, verifiable with `shasum -a
+256 -c checksums.txt` or `sha256sum -c checksums.txt`). Check the embedded
+version of any binary with `dbdump --version`.
