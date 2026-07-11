@@ -25,26 +25,60 @@ short aliases.
 
 | Flag | Alias | Description |
 |---|---|---|
-| `--database` | `-db` | Name of the database to dump (required) |
+| `--database` | `-db` | Name of the database to dump; comma-separated for multiple (`-db=a,b,c`) (required unless `--list-databases` is set) |
 | `--username` | `-un` | Username to connect with (required) |
 | `--password` | `-pw` | Password to connect with |
 | `--hostname` | `-hn` | Host/IP of the database server (default `localhost`) |
 | `--port-number` | `-pn` | Port to connect on (default `9000` for ClickHouse, `5432` for Postgres, `3306` for MySQL) |
 | `--database-type` | `-dt` | `clickhouse` \| `postgres` \| `mysql` (default `clickhouse`) |
+| `--list-databases` | `-ld` | List databases available on the server and exit; no dump is taken, `--database` isn't required |
 | `--schema-only` | `-so` | Dump only `CREATE` statements, no data |
 | `--split-insert` | `-si` | Group row data into multi-row `INSERT` statements |
 | `--split-insert-size` | `-sis` | Rows per multi-row `INSERT` (default 100; passing this implies `--split-insert`) |
 | `--data-compact` | `-dc` | `true` = compact/machine-friendly single-line INSERTs, `false` = pretty/human-readable, one row per line (default `true`) |
 | `--dump-mv-data` | `-dmvd` | Dump an explicit data snapshot for materialized views (default `false` -- see below) |
+| `--split-dump-per-database` | `-sdpd` | With multiple `--database` values, one output file per database (default `true`); `false` combines them into one file |
 | `--compress` | `-c` | Compress the output as it's written: `none`, `gzip`, `zip` (default `none`) |
-| `--output` | `-o` | Output file path (default `<database>_<timestamp>.sql`, with `.gz`/`.zip` appended automatically when `--compress` is set) |
+| `--output` | `-o` | Output file path (default `<database>_<timestamp>.sql`, with `.gz`/`.zip` appended automatically when `--compress` is set, and `_<database>` inserted per file when splitting a multi-database dump) |
 
-## Example
+## Examples
 
 ```sh
+# List databases on a server before deciding what to dump
+dbdump -ld -un=default -pw=secret -hn=10.0.0.5
+
+# Single database, split-insert batches of 200, pretty-printed, gzip-compressed
 dbdump -db=analytics -un=default -pw=secret -hn=10.0.0.5 -pn=9000 \
   -si -sis=200 -dc=false -c=gzip -o=analytics_dump.sql
+
+# Multiple databases -> one file per database (default split behavior)
+dbdump -db=analytics,billing,logs -un=default -pw=secret
+
+# Multiple databases -> combined into a single file
+dbdump -db=analytics,billing -un=default -pw=secret -sdpd=false -o=combined.sql
 ```
+
+Run `dbdump` with no arguments for the full flag reference and more examples.
+
+## Multiple databases: `--database`/`-db` and `--split-dump-per-database`/`-sdpd`
+
+`-db` accepts a comma-separated list (`-db=a,b,c`). Each database is
+introspected and dumped independently -- dependency ordering, the
+materialized-view handling below, and everything else in this document
+applies per database; nothing is shared or ordered *across* databases.
+
+By default (`-sdpd` / `--split-dump-per-database=true`), each database gets
+its own output file, named by inserting `_<database>` before the
+extension of `--output` (or the computed default). With `-sdpd=false`,
+every database is written into a single combined file, one after another,
+separated by a comment divider.
+
+## `--list-databases`/`-ld`
+
+Connects and prints every database on the server (one per line to stdout),
+then exits without dumping anything. `--database` is not required with
+this flag. Useful for discovering what's available before deciding what to
+pass to `-db`.
 
 ## How dependency ordering works (ClickHouse)
 

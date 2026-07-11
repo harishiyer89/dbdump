@@ -35,7 +35,12 @@ const (
 
 // Config holds all settings for a single dump run.
 type Config struct {
-	Database     string
+	// Database is the database currently being dumped. For a multi-database
+	// run, the caller sets this to each entry of Databases in turn before
+	// invoking Dumper.Dump.
+	Database  string
+	Databases []string // parsed from the comma-separated --database/-db value
+
 	Username     string
 	Password     string
 	Hostname     string
@@ -47,6 +52,9 @@ type Config struct {
 	SplitInsertSize int
 	DataCompact     bool
 	DumpMVData      bool
+
+	ListDatabases        bool
+	SplitDumpPerDatabase bool
 
 	Output      string
 	Compression Compression
@@ -67,8 +75,16 @@ func Parse(args []string) (*Config, error) {
 	cfg := &Config{}
 
 	var database, database2 string
-	fs.StringVar(&database, "database", "", "Name of the database to dump")
+	fs.StringVar(&database, "database", "", "Name of the database to dump; comma-separated for multiple (e.g. -db=a,b,c)")
 	fs.StringVar(&database2, "db", "", "Alias for --database")
+
+	var listDatabases, listDatabases2 bool
+	fs.BoolVar(&listDatabases, "list-databases", false, "List databases available on the server and exit (no dump is taken)")
+	fs.BoolVar(&listDatabases2, "ld", false, "Alias for --list-databases")
+
+	var splitDumpPerDatabase, splitDumpPerDatabase2 bool
+	fs.BoolVar(&splitDumpPerDatabase, "split-dump-per-database", true, "With multiple databases, write one output file per database (default) instead of one combined file")
+	fs.BoolVar(&splitDumpPerDatabase2, "sdpd", true, "Alias for --split-dump-per-database")
 
 	var username, username2 string
 	fs.StringVar(&username, "username", "", "Username used to connect to the target database")
@@ -123,13 +139,30 @@ func Parse(args []string) (*Config, error) {
 	}
 
 	cfg.Database = firstNonEmpty(database2, database)
+	cfg.Databases = splitDatabases(cfg.Database)
 	cfg.Username = firstNonEmpty(username2, username)
 	cfg.Password = firstNonEmpty(password2, password)
 	cfg.Hostname = firstNonEmpty(hostname2, hostname)
 	cfg.DatabaseType = DatabaseType(strings.ToLower(firstNonEmpty(dbType2, dbType)))
 	cfg.SchemaOnly = schemaOnly || schemaOnly2
 	cfg.SplitInsert = splitInsert || splitInsert2
+	cfg.ListDatabases = listDatabases || listDatabases2
 	cfg.Output = firstNonEmpty(output2, output)
+
+	// split-dump-per-database defaults to true, so unlike the other bool
+	// flags above it can't just OR the two vars together -- an explicit
+	// -sdpd=false would get silently overridden back to true by the
+	// untouched long-form flag's default. Only apply a flag's value if
+	// the user actually passed it; the alias wins if both were passed.
+	cfg.SplitDumpPerDatabase = true
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "split-dump-per-database":
+			cfg.SplitDumpPerDatabase = splitDumpPerDatabase
+		case "sdpd":
+			cfg.SplitDumpPerDatabase = splitDumpPerDatabase2
+		}
+	})
 
 	if p := firstNonZeroInt(port2, port); p != 0 {
 		cfg.Port = p
@@ -178,11 +211,12 @@ func (c *Config) applyDefaultsAndValidate() error {
 		return fmt.Errorf("unsupported --database-type %q: must be one of clickhouse, postgres, mysql", c.DatabaseType)
 	}
 
-	if c.Database == "" {
-		return fmt.Errorf("--database (or -db) is required")
-	}
 	if c.Username == "" {
 		return fmt.Errorf("--username (or -un) is required")
+	}
+
+	if !c.ListDatabases && len(c.Databases) == 0 {
+		return fmt.Errorf("--database (or -db) is required")
 	}
 
 	if c.Port == 0 {
@@ -193,11 +227,42 @@ func (c *Config) applyDefaultsAndValidate() error {
 		return fmt.Errorf("--split-insert-size must be a positive integer, got %d", c.SplitInsertSize)
 	}
 
-	if c.Output == "" {
-		c.Output = fmt.Sprintf("%s_%s.sql", c.Database, time.Now().Format("20060102_150405"))
+	if c.Output == "" && !c.ListDatabases {
+		ts := time.Now().Format("20060102_150405")
+		switch {
+		case len(c.Databases) == 1:
+			c.Output = fmt.Sprintf("%s_%s.sql", c.Databases[0], ts)
+		case c.SplitDumpPerDatabase:
+			// Per-database file names are derived from this base at dump
+			// time (see cmd/dbdump's perDatabasePath), so it deliberately
+			// doesn't bake in any one database's name.
+			c.Output = fmt.Sprintf("dbdump_%s.sql", ts)
+		default:
+			c.Output = fmt.Sprintf("multidb_%s.sql", ts)
+		}
+	}
+
+	if len(c.Databases) > 0 {
+		c.Database = c.Databases[0]
 	}
 
 	return nil
+}
+
+// splitDatabases parses a comma-separated --database/-db value into
+// individual, trimmed, non-empty database names.
+func splitDatabases(raw string) []string {
+	if raw == "" {
+		return nil
+	}
+	var names []string
+	for _, part := range strings.Split(raw, ",") {
+		name := strings.TrimSpace(part)
+		if name != "" {
+			names = append(names, name)
+		}
+	}
+	return names
 }
 
 func parseBool(s string) (bool, error) {
@@ -239,12 +304,15 @@ Long-form flags take two dashes (--database); short aliases take one (-db).
 Both -flag and --flag work for any flag -- this is just the documented style.
 
 Connection:
-  --database, -db          Name of the database to dump (required)
+  --database, -db          Name of the database to dump; comma-separated for multiple
+                           (e.g. -db=a,b,c) (required unless --list-databases is set)
   --username, -un          Username to connect with (required)
   --password, -pw          Password to connect with
   --hostname, -hn          Host/IP of the database server (default "localhost")
   --port-number, -pn       Port to connect on (default depends on --database-type)
   --database-type, -dt     clickhouse | postgres | mysql (default "clickhouse")
+  --list-databases, -ld    List databases available on the server and exit (no dump is taken;
+                           --database is not required with this flag)
 
 Dump behavior:
   --schema-only, -so       Dump only CREATE statements, no data
@@ -253,9 +321,35 @@ Dump behavior:
   --data-compact, -dc      true=compact/machine-friendly, false=pretty/human-readable (default true)
   --dump-mv-data, -dmvd    Dump an explicit data snapshot for materialized views (default false;
                            see README for why the default skips this)
+  --split-dump-per-database, -sdpd  With multiple databases, write one output file per
+                           database (default true); set to false for one combined file
   --compress, -c           Compress the output as it's written: none, gzip, zip (default "none")
   --output, -o             Output file path (default "<database>_<timestamp>.sql", with
-                           .gz/.zip appended automatically when --compress is set)
+                           .gz/.zip appended automatically when --compress is set, and
+                           _<database> inserted per file when dumping multiple databases
+                           with --split-dump-per-database)
+
+Examples:
+  # List databases on a server before deciding what to dump
+  dbdump -ld -un=default -pw=secret -hn=10.0.0.5
+
+  # Dump a single ClickHouse database
+  dbdump -db=analytics -un=default -pw=secret -hn=10.0.0.5 -pn=9000
+
+  # Schema only, no data
+  dbdump -db=analytics -un=default -pw=secret -so
+
+  # Pretty-printed data in multi-row INSERTs of 200 rows each
+  dbdump -db=analytics -un=default -pw=secret -si -sis=200 -dc=false
+
+  # Multiple databases, one gzip-compressed file per database (default split behavior)
+  dbdump -db=analytics,billing,logs -un=default -pw=secret -c=gzip
+
+  # Multiple databases combined into a single .sql file
+  dbdump -db=analytics,billing -un=default -pw=secret -sdpd=false -o=combined.sql
+
+  # Exact snapshot including materialized view data (see README for when this matters)
+  dbdump -db=analytics -un=default -pw=secret -dmvd
 
 `)
 	fs.PrintDefaults()

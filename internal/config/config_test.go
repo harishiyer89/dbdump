@@ -1,0 +1,127 @@
+package config
+
+import (
+	"reflect"
+	"testing"
+)
+
+func TestParse_CommaSeparatedDatabases(t *testing.T) {
+	cfg, err := Parse([]string{"-db=a, b ,c", "-un=default"})
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	want := []string{"a", "b", "c"}
+	if !reflect.DeepEqual(cfg.Databases, want) {
+		t.Errorf("Databases = %v, want %v (whitespace around commas should be trimmed)", cfg.Databases, want)
+	}
+	if cfg.Database != "a" {
+		t.Errorf("Database = %q, want %q (first entry, used as the initial connect target)", cfg.Database, "a")
+	}
+}
+
+func TestParse_SingleDatabaseBackwardCompatible(t *testing.T) {
+	cfg, err := Parse([]string{"-db=analytics", "-un=default"})
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if !reflect.DeepEqual(cfg.Databases, []string{"analytics"}) {
+		t.Errorf("Databases = %v, want [analytics]", cfg.Databases)
+	}
+	if cfg.Database != "analytics" {
+		t.Errorf("Database = %q, want analytics", cfg.Database)
+	}
+}
+
+func TestParse_ListDatabasesSkipsDatabaseRequirement(t *testing.T) {
+	cfg, err := Parse([]string{"-ld", "-un=default"})
+	if err != nil {
+		t.Fatalf("Parse should not require -db when -ld is set: %v", err)
+	}
+	if !cfg.ListDatabases {
+		t.Error("expected ListDatabases to be true")
+	}
+	if len(cfg.Databases) != 0 {
+		t.Errorf("expected no databases, got %v", cfg.Databases)
+	}
+	if cfg.Output != "" {
+		t.Errorf("expected no default output file for -ld, got %q", cfg.Output)
+	}
+}
+
+func TestParse_DatabaseStillRequiredWithoutListDatabases(t *testing.T) {
+	_, err := Parse([]string{"-un=default"})
+	if err == nil {
+		t.Fatal("expected an error when -db is missing and -ld is not set")
+	}
+}
+
+func TestParse_SplitDumpPerDatabaseDefaultsTrue(t *testing.T) {
+	cfg, err := Parse([]string{"-db=a,b", "-un=default"})
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if !cfg.SplitDumpPerDatabase {
+		t.Error("expected SplitDumpPerDatabase to default to true")
+	}
+}
+
+func TestParse_SplitDumpPerDatabaseExplicitFalseSticks(t *testing.T) {
+	cfg, err := Parse([]string{"-db=a,b", "-un=default", "-sdpd=false"})
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if cfg.SplitDumpPerDatabase {
+		t.Error("expected an explicit -sdpd=false to stick, not get overridden back to the long-form flag's default true")
+	}
+}
+
+func TestParse_SplitDumpPerDatabaseLongFormExplicitFalse(t *testing.T) {
+	cfg, err := Parse([]string{"-db=a,b", "-un=default", "-split-dump-per-database=false"})
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if cfg.SplitDumpPerDatabase {
+		t.Error("expected an explicit --split-dump-per-database=false to stick")
+	}
+}
+
+func TestParse_DefaultOutputNaming(t *testing.T) {
+	cases := []struct {
+		name       string
+		args       []string
+		wantSuffix string
+	}{
+		{"single database", []string{"-db=analytics", "-un=default"}, ""},
+		{"multi database split (default)", []string{"-db=a,b", "-un=default"}, ""},
+		{"multi database combined", []string{"-db=a,b", "-un=default", "-sdpd=false"}, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := Parse(tc.args)
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			if cfg.Output == "" {
+				t.Error("expected a non-empty default output path")
+			}
+		})
+	}
+}
+
+func TestSplitDatabases(t *testing.T) {
+	cases := []struct {
+		in   string
+		want []string
+	}{
+		{"", nil},
+		{"a", []string{"a"}},
+		{"a,b,c", []string{"a", "b", "c"}},
+		{" a , b ,, c ", []string{"a", "b", "c"}},
+	}
+	for _, tc := range cases {
+		got := splitDatabases(tc.in)
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("splitDatabases(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}

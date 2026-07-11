@@ -17,8 +17,12 @@ type Dumper interface {
 	Connect(ctx context.Context, cfg *config.Config) error
 
 	// Dump writes the dependency-ordered schema (and, unless
-	// cfg.SchemaOnly, data) to w.
+	// cfg.SchemaOnly, data) for cfg.Database to w.
 	Dump(ctx context.Context, w io.Writer, cfg *config.Config) error
+
+	// ListDatabases returns the names of every database visible on the
+	// connected server, for --list-databases.
+	ListDatabases(ctx context.Context) ([]string, error)
 
 	// Close releases any resources held by the connection.
 	Close() error

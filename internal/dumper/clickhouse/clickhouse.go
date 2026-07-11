@@ -29,10 +29,18 @@ func New() dumper.Dumper { return &Dumper{} }
 
 // Connect opens a native-protocol connection to ClickHouse.
 func (d *Dumper) Connect(ctx context.Context, cfg *config.Config) error {
+	// cfg.Database is empty for --list-databases (there's no target
+	// database yet); ClickHouse still requires some database name in the
+	// handshake, and every server has "default".
+	authDatabase := cfg.Database
+	if authDatabase == "" {
+		authDatabase = "default"
+	}
+
 	conn, err := ch.Open(&ch.Options{
 		Addr: []string{fmt.Sprintf("%s:%d", cfg.Hostname, cfg.Port)},
 		Auth: ch.Auth{
-			Database: cfg.Database,
+			Database: authDatabase,
 			Username: cfg.Username,
 			Password: cfg.Password,
 		},
@@ -59,6 +67,34 @@ func (d *Dumper) Close() error {
 		return nil
 	}
 	return d.conn.Close()
+}
+
+// ListDatabases returns every database name visible on the connected
+// server, in the order ClickHouse's system.databases reports them.
+func (d *Dumper) ListDatabases(ctx context.Context) ([]string, error) {
+	if d.conn == nil {
+		return nil, fmt.Errorf("clickhouse: not connected")
+	}
+
+	rows, err := d.conn.Query(ctx, "SELECT name FROM system.databases ORDER BY name")
+	if err != nil {
+		return nil, fmt.Errorf("query system.databases: %w", err)
+	}
+	defer rows.Close()
+
+	var names []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, fmt.Errorf("scan system.databases row: %w", err)
+		}
+		names = append(names, name)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate system.databases: %w", err)
+	}
+
+	return names, nil
 }
 
 // Dump writes a dependency-ordered schema (and, unless cfg.SchemaOnly,

@@ -13,16 +13,16 @@ import (
 	"github.com/littlebitlabs/dbdump/internal/config"
 )
 
-// openOutput creates the dump's output file and, if compression is
+// openOutput creates the dump's output file at path and, if compression is
 // requested, wraps it with a streaming compressor so SQL text is
 // compressed incrementally as dbdump writes it -- not buffered in full and
 // compressed as a separate pass afterward. It returns the writer to pass
-// to Dumper.Dump and the actual on-disk path (which may differ from
-// cfg.Output if a compression extension had to be appended).
-func openOutput(cfg *config.Config) (io.WriteCloser, string, error) {
-	switch cfg.Compression {
+// to Dumper.Dump and the actual on-disk path (which may differ from path
+// if a compression extension had to be appended).
+func openOutput(path string, compression config.Compression) (io.WriteCloser, string, error) {
+	switch compression {
 	case config.CompressionGzip:
-		path := ensureExt(cfg.Output, ".gz")
+		path = ensureExt(path, ".gz")
 		f, err := os.Create(path)
 		if err != nil {
 			return nil, "", err
@@ -30,7 +30,7 @@ func openOutput(cfg *config.Config) (io.WriteCloser, string, error) {
 		return &gzipWriteCloser{gz: gzip.NewWriter(f), f: f}, path, nil
 
 	case config.CompressionZip:
-		path := ensureExt(cfg.Output, ".zip")
+		path = ensureExt(path, ".zip")
 		f, err := os.Create(path)
 		if err != nil {
 			return nil, "", err
@@ -55,11 +55,11 @@ func openOutput(cfg *config.Config) (io.WriteCloser, string, error) {
 		return &zipWriteCloser{zw: zw, f: f, entry: entryWriter}, path, nil
 
 	default:
-		f, err := os.Create(cfg.Output)
+		f, err := os.Create(path)
 		if err != nil {
 			return nil, "", err
 		}
-		return f, cfg.Output, nil
+		return f, path, nil
 	}
 }
 
@@ -69,6 +69,15 @@ func ensureExt(path, ext string) string {
 		return path
 	}
 	return path + ext
+}
+
+// perDatabasePath inserts "_<database>" before base's extension, so
+// per-database output files derived from either a user-supplied --output
+// or the computed default both get a distinct, self-describing name.
+func perDatabasePath(base, database string) string {
+	ext := filepath.Ext(base)
+	stem := strings.TrimSuffix(base, ext)
+	return fmt.Sprintf("%s_%s%s", stem, database, ext)
 }
 
 type gzipWriteCloser struct {

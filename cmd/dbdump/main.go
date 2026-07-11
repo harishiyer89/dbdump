@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/littlebitlabs/dbdump/internal/config"
@@ -54,16 +55,58 @@ func run(args []string) error {
 	}
 	defer d.Close()
 
-	wc, actualPath, err := openOutput(cfg)
+	if cfg.ListDatabases {
+		return listDatabases(ctx, d)
+	}
+
+	// A single database, or multiple databases explicitly combined into
+	// one file, both just mean "everything in one output file" -- the
+	// loop is a no-op wrapper for the single-database case, which keeps
+	// its exact original (non-suffixed) output naming.
+	if len(cfg.Databases) == 1 || !cfg.SplitDumpPerDatabase {
+		return dumpCombined(ctx, d, cfg)
+	}
+	return dumpSplit(ctx, d, cfg)
+}
+
+func listDatabases(ctx context.Context, d dumper.Dumper) error {
+	names, err := d.ListDatabases(ctx)
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		fmt.Println(name)
+	}
+	return nil
+}
+
+// dumpCombined writes every database in cfg.Databases into a single output
+// file, one after another.
+func dumpCombined(ctx context.Context, d dumper.Dumper, cfg *config.Config) error {
+	wc, actualPath, err := openOutput(cfg.Output, cfg.Compression)
 	if err != nil {
 		return fmt.Errorf("create output file: %w", err)
 	}
-
 	bw := bufio.NewWriter(wc)
 
 	start := time.Now()
-	fmt.Fprintf(os.Stderr, "dumping database %q -> %s...\n", cfg.Database, actualPath)
-	dumpErr := d.Dump(ctx, bw, cfg)
+	label := fmt.Sprintf("databases %s", strings.Join(cfg.Databases, ", "))
+	if len(cfg.Databases) == 1 {
+		label = fmt.Sprintf("database %q", cfg.Databases[0])
+	}
+	fmt.Fprintf(os.Stderr, "dumping %s -> %s...\n", label, actualPath)
+
+	var dumpErr error
+	for i, dbName := range cfg.Databases {
+		if i > 0 {
+			fmt.Fprintf(bw, "\n\n-- ================================================================\n\n")
+		}
+		cfg.Database = dbName
+		if dumpErr = d.Dump(ctx, bw, cfg); dumpErr != nil {
+			break
+		}
+	}
+
 	flushErr := bw.Flush()
 	closeErr := wc.Close()
 
@@ -78,5 +121,39 @@ func run(args []string) error {
 	}
 
 	fmt.Fprintf(os.Stderr, "done in %s -> %s\n", time.Since(start).Round(time.Millisecond), actualPath)
+	return nil
+}
+
+// dumpSplit writes each database in cfg.Databases to its own output file.
+func dumpSplit(ctx context.Context, d dumper.Dumper, cfg *config.Config) error {
+	start := time.Now()
+
+	for _, dbName := range cfg.Databases {
+		cfg.Database = dbName
+		path := perDatabasePath(cfg.Output, dbName)
+
+		wc, actualPath, err := openOutput(path, cfg.Compression)
+		if err != nil {
+			return fmt.Errorf("create output file for database %q: %w", dbName, err)
+		}
+		bw := bufio.NewWriter(wc)
+
+		fmt.Fprintf(os.Stderr, "dumping database %q -> %s...\n", dbName, actualPath)
+		dumpErr := d.Dump(ctx, bw, cfg)
+		flushErr := bw.Flush()
+		closeErr := wc.Close()
+
+		if dumpErr != nil {
+			return fmt.Errorf("database %q: %w", dbName, dumpErr)
+		}
+		if flushErr != nil {
+			return fmt.Errorf("flush output file for database %q: %w", dbName, flushErr)
+		}
+		if closeErr != nil {
+			return fmt.Errorf("finalize output file for database %q: %w", dbName, closeErr)
+		}
+	}
+
+	fmt.Fprintf(os.Stderr, "done in %s\n", time.Since(start).Round(time.Millisecond))
 	return nil
 }

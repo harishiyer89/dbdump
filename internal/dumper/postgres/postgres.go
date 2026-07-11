@@ -27,4 +27,8 @@ func (d *Dumper) Dump(ctx context.Context, w io.Writer, cfg *config.Config) erro
 	return fmt.Errorf("database type %q is not implemented yet", config.Postgres)
 }
 
+func (d *Dumper) ListDatabases(ctx context.Context) ([]string, error) {
+	return nil, fmt.Errorf("database type %q is not implemented yet", config.Postgres)
+}
+
 func (d *Dumper) Close() error { return nil }
