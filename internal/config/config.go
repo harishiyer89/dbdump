@@ -65,7 +65,12 @@ type Config struct {
 // -h/--help was requested.
 func Parse(args []string) (*Config, error) {
 	fs := flag.NewFlagSet("dbdump", flag.ContinueOnError)
-	fs.Usage = func() { printUsage(fs) }
+	fs.Usage = printUsage
+
+	if len(args) == 0 {
+		fs.Usage()
+		return nil, flag.ErrHelp
+	}
 
 	cfg := &Config{}
 
@@ -128,15 +133,6 @@ func Parse(args []string) (*Config, error) {
 	var compress, compress2 string
 	fs.StringVar(&compress, "compress", string(CompressionNone), "Compress the output as it's written: none, gzip, or zip")
 	fs.StringVar(&compress2, "c", "", "Alias for --compress")
-
-	if len(args) == 0 {
-		// All flags are registered above this point, so fs.PrintDefaults
-		// (called at the end of printUsage) has something to list --
-		// calling fs.Usage() before registration would silently print
-		// nothing for that section.
-		fs.Usage()
-		return nil, flag.ErrHelp
-	}
 
 	if err := fs.Parse(args); err != nil {
 		return nil, err
@@ -298,7 +294,11 @@ func firstNonZeroInt(vals ...int) int {
 	return 0
 }
 
-func printUsage(fs *flag.FlagSet) {
+// printUsage is the sole source of dbdump's help text -- there's no
+// fs.PrintDefaults() fallback, so every flag registered in Parse must have
+// an entry here too, and Examples must stay last (nothing gets appended
+// after this).
+func printUsage() {
 	fmt.Fprintf(os.Stderr, `dbdump - dump database schema and data to a .sql file
 
 Usage:
@@ -354,7 +354,5 @@ Examples:
 
   # Exact snapshot including materialized view data (see README for when this matters)
   dbdump -db=analytics -un=default -pw=secret -dmvd
-
 `)
-	fs.PrintDefaults()
 }
