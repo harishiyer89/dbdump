@@ -67,11 +67,6 @@ func Parse(args []string) (*Config, error) {
 	fs := flag.NewFlagSet("dbdump", flag.ContinueOnError)
 	fs.Usage = func() { printUsage(fs) }
 
-	if len(args) == 0 {
-		fs.Usage()
-		return nil, flag.ErrHelp
-	}
-
 	cfg := &Config{}
 
 	var database, database2 string
@@ -133,6 +128,15 @@ func Parse(args []string) (*Config, error) {
 	var compress, compress2 string
 	fs.StringVar(&compress, "compress", string(CompressionNone), "Compress the output as it's written: none, gzip, or zip")
 	fs.StringVar(&compress2, "c", "", "Alias for --compress")
+
+	if len(args) == 0 {
+		// All flags are registered above this point, so fs.PrintDefaults
+		// (called at the end of printUsage) has something to list --
+		// calling fs.Usage() before registration would silently print
+		// nothing for that section.
+		fs.Usage()
+		return nil, flag.ErrHelp
+	}
 
 	if err := fs.Parse(args); err != nil {
 		return nil, err

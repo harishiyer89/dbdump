@@ -1,9 +1,57 @@
 package config
 
 import (
+	"errors"
+	"flag"
+	"io"
+	"os"
 	"reflect"
+	"strings"
 	"testing"
 )
+
+// captureUsage runs Parse(args) (expected to fail with flag.ErrHelp) and
+// returns whatever it wrote to stderr.
+func captureUsage(t *testing.T, args []string) string {
+	t.Helper()
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	origStderr := os.Stderr
+	os.Stderr = w
+	defer func() { os.Stderr = origStderr }()
+
+	_, parseErr := Parse(args)
+
+	w.Close()
+	out, _ := io.ReadAll(r)
+
+	if !errors.Is(parseErr, flag.ErrHelp) {
+		t.Fatalf("Parse(%v) error = %v, want flag.ErrHelp", args, parseErr)
+	}
+	return string(out)
+}
+
+// TestParse_NoArgsPrintsFullUsage guards against a bug where invoking
+// Parse with zero args short-circuited to fs.Usage() before any flags had
+// been registered via fs.StringVar/fs.BoolVar, so fs.PrintDefaults (called
+// at the end of printUsage) silently printed nothing -- a bare `dbdump`
+// invocation showed the handwritten usage text but was missing the
+// alphabetical per-flag defaults section that `dbdump -h` still showed.
+func TestParse_NoArgsPrintsFullUsage(t *testing.T) {
+	noArgsOutput := captureUsage(t, nil)
+	helpOutput := captureUsage(t, []string{"-h"})
+
+	if noArgsOutput != helpOutput {
+		t.Errorf("no-args usage output differs from -h usage output:\n--- no-args ---\n%s\n--- -h ---\n%s", noArgsOutput, helpOutput)
+	}
+
+	if !strings.Contains(noArgsOutput, "-split-dump-per-database") {
+		t.Errorf("no-args usage output is missing the fs.PrintDefaults() flag list:\n%s", noArgsOutput)
+	}
+}
 
 func TestParse_CommaSeparatedDatabases(t *testing.T) {
 	cfg, err := Parse([]string{"-db=a, b ,c", "-un=default"})
