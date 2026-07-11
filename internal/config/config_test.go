@@ -48,8 +48,19 @@ func TestParse_NoArgsPrintsFullUsage(t *testing.T) {
 		t.Errorf("no-args usage output differs from -h usage output:\n--- no-args ---\n%s\n--- -h ---\n%s", noArgsOutput, helpOutput)
 	}
 
+	groupedIdx := strings.Index(noArgsOutput, "Connection:")
+	rawListIdx := strings.Index(noArgsOutput, "All flags:")
+	examplesIdx := strings.Index(noArgsOutput, "Examples:")
+
+	if groupedIdx == -1 || rawListIdx == -1 || examplesIdx == -1 {
+		t.Fatalf("usage output is missing a section (grouped options / raw flag list / examples):\n%s", noArgsOutput)
+	}
+	if !(groupedIdx < rawListIdx && rawListIdx < examplesIdx) {
+		t.Errorf("usage sections out of order: want grouped options, then raw flag list, then examples; got indices %d, %d, %d", groupedIdx, rawListIdx, examplesIdx)
+	}
+
 	if !strings.Contains(noArgsOutput, "-split-dump-per-database") {
-		t.Errorf("no-args usage output is missing the fs.PrintDefaults() flag list:\n%s", noArgsOutput)
+		t.Errorf("usage output is missing the fs.PrintDefaults() flag list:\n%s", noArgsOutput)
 	}
 }
 

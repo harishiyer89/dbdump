@@ -65,12 +65,7 @@ type Config struct {
 // -h/--help was requested.
 func Parse(args []string) (*Config, error) {
 	fs := flag.NewFlagSet("dbdump", flag.ContinueOnError)
-	fs.Usage = printUsage
-
-	if len(args) == 0 {
-		fs.Usage()
-		return nil, flag.ErrHelp
-	}
+	fs.Usage = func() { printUsage(fs) }
 
 	cfg := &Config{}
 
@@ -133,6 +128,15 @@ func Parse(args []string) (*Config, error) {
 	var compress, compress2 string
 	fs.StringVar(&compress, "compress", string(CompressionNone), "Compress the output as it's written: none, gzip, or zip")
 	fs.StringVar(&compress2, "c", "", "Alias for --compress")
+
+	if len(args) == 0 {
+		// Checked after every flag above is registered: fs.PrintDefaults
+		// (called from printUsage) needs them registered to list anything,
+		// and calling fs.Usage() before that point would silently print
+		// an empty "All flags:" section.
+		fs.Usage()
+		return nil, flag.ErrHelp
+	}
 
 	if err := fs.Parse(args); err != nil {
 		return nil, err
@@ -294,11 +298,13 @@ func firstNonZeroInt(vals ...int) int {
 	return 0
 }
 
-// printUsage is the sole source of dbdump's help text -- there's no
-// fs.PrintDefaults() fallback, so every flag registered in Parse must have
-// an entry here too, and Examples must stay last (nothing gets appended
-// after this).
-func printUsage() {
+// printUsage prints dbdump's full help text, in three parts, in order:
+// a handwritten, grouped summary of every flag; the raw alphabetical
+// flag list from fs.PrintDefaults() as an exhaustive cross-check; and
+// worked examples last. If a flag is added to Parse, add it to the
+// grouped summary below too -- fs.PrintDefaults() alone won't show its
+// grouping or the -X/--X alias relationship.
+func printUsage(fs *flag.FlagSet) {
 	fmt.Fprintf(os.Stderr, `dbdump - dump database schema and data to a .sql file
 
 Usage:
@@ -333,6 +339,10 @@ Dump behavior:
                            _<database> inserted per file when dumping multiple databases
                            with --split-dump-per-database)
 
+All flags:
+`)
+	fs.PrintDefaults()
+	fmt.Fprintf(os.Stderr, `
 Examples:
   # List databases on a server before deciding what to dump
   dbdump -ld -un=default -pw=secret -hn=10.0.0.5
