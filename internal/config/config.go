@@ -59,6 +59,11 @@ func Parse(args []string) (*Config, error) {
 	fs := flag.NewFlagSet("dbdump", flag.ContinueOnError)
 	fs.Usage = func() { printUsage(fs) }
 
+	if len(args) == 0 {
+		fs.Usage()
+		return nil, flag.ErrHelp
+	}
+
 	cfg := &Config{}
 
 	var database, database2 string
