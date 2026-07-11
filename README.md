@@ -33,6 +33,7 @@ short aliases.
 | `--database-type` | `-dt` | `clickhouse` \| `postgres` \| `mysql` (default `clickhouse`) |
 | `--list-databases` | `-ld` | List databases available on the server and exit; no dump is taken, `--database` isn't required |
 | `--schema-only` | `-so` | Dump only `CREATE` statements, no data |
+| `--add-drop-statement` | `-ads` | Precede each `CREATE` with `DROP ... IF EXISTS` (default `false` -- see below) |
 | `--split-insert` | `-si` | Group row data into multi-row `INSERT` statements |
 | `--split-insert-size` | `-sis` | Rows per multi-row `INSERT` (default 100; passing this implies `--split-insert`) |
 | `--data-compact` | `-dc` | `true` = compact/machine-friendly single-line INSERTs, `false` = pretty/human-readable, one row per line (default `true`) |
@@ -86,6 +87,26 @@ always omitted: `system`, `information_schema`/`INFORMATION_SCHEMA`, and
 There's no flag to include them -- if you keep real tables in `default`,
 pass `-db=default` directly; it works fine as a dump target even though it
 doesn't show up in the `-ld` listing.
+
+## `--add-drop-statement`/`-ads`
+
+Off by default. With it off, every `CREATE` statement in the dump has no
+`DROP` before it -- if the destination already has an object with that
+name, the `CREATE` fails loudly (`Table already exists`) and the replay
+stops right there, instead of silently dropping and replacing whatever
+was already in that table. That's the safer default for a tool whose
+whole job is generating a file full of schema-mutating statements: it
+means running the dump against the wrong (e.g. production) database by
+mistake fails fast instead of quietly wiping it out.
+
+Turn it on (`-ads`) when you actually want drop-and-replace semantics --
+recreating a database from scratch, refreshing a staging environment from
+a snapshot, etc. Every object gets `DROP ... IF EXISTS` right before its
+`CREATE`, with one exception: Views and MaterializedViews are dropped
+once, up front, by the same preamble described in `--dump-mv-data` above
+(not repeated again right before each one's own `CREATE` -- earlier
+builds did this and printed the same `DROP TABLE IF EXISTS` for a view
+twice).
 
 ## How dependency ordering works (ClickHouse)
 

@@ -47,11 +47,12 @@ type Config struct {
 	Port         int
 	DatabaseType DatabaseType
 
-	SchemaOnly      bool
-	SplitInsert     bool
-	SplitInsertSize int
-	DataCompact     bool
-	DumpMVData      bool
+	SchemaOnly       bool
+	SplitInsert      bool
+	SplitInsertSize  int
+	DataCompact      bool
+	DumpMVData       bool
+	AddDropStatement bool
 
 	ListDatabases        bool
 	SplitDumpPerDatabase bool
@@ -125,6 +126,10 @@ func Parse(args []string) (*Config, error) {
 	fs.BoolVar(&dumpMVData, "dump-mv-data", false, "Dump an explicit data snapshot for materialized views (see README for the tradeoffs)")
 	fs.BoolVar(&dumpMVData2, "dmvd", false, "Alias for --dump-mv-data")
 
+	var addDropStatement, addDropStatement2 bool
+	fs.BoolVar(&addDropStatement, "add-drop-statement", false, "Precede each CREATE with DROP ... IF EXISTS (default false: CREATE fails loudly on a conflict instead of silently replacing it)")
+	fs.BoolVar(&addDropStatement2, "ads", false, "Alias for --add-drop-statement")
+
 	var compress, compress2 string
 	fs.StringVar(&compress, "compress", string(CompressionNone), "Compress the output as it's written: none, gzip, or zip")
 	fs.StringVar(&compress2, "c", "", "Alias for --compress")
@@ -188,6 +193,7 @@ func Parse(args []string) (*Config, error) {
 	}
 
 	cfg.DumpMVData = dumpMVData || dumpMVData2
+	cfg.AddDropStatement = addDropStatement || addDropStatement2
 
 	compressRaw := strings.ToLower(strings.TrimSpace(firstNonEmpty(compress2, compress)))
 	switch compressRaw {
@@ -327,6 +333,8 @@ Connection:
 
 Dump behavior:
   --schema-only, -so       Dump only CREATE statements, no data
+  --add-drop-statement, -ads  Precede each CREATE with DROP ... IF EXISTS (default false:
+                           CREATE fails loudly on a conflict instead of silently replacing it)
   --split-insert, -si      Group row data into multi-row INSERT statements
   --split-insert-size, -sis  Rows per multi-row INSERT (default 100, implies --split-insert)
   --data-compact, -dc      true=compact/machine-friendly, false=pretty/human-readable (default true)
@@ -365,5 +373,8 @@ Examples:
 
   # Exact snapshot including materialized view data (see README for when this matters)
   dbdump -db=analytics -un=default -pw=secret -dmvd
+
+  # Full recreate-from-scratch: drop-and-replace every object before its CREATE
+  dbdump -db=analytics -un=default -pw=secret -ads
 `)
 }

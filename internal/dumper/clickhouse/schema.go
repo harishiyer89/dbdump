@@ -43,17 +43,24 @@ func writeDropViewsPreamble(w io.Writer, database string, entities []*entity) {
 	fmt.Fprintln(w)
 }
 
-// writeSchema emits the DROP + CREATE statements for a single entity.
-func writeSchema(w io.Writer, e *entity) error {
+// writeSchema emits the CREATE statement for a single entity, preceded by
+// a DROP IF EXISTS only when addDrop is set. Views and materialized views
+// are skipped here even when addDrop is set: writeDropViewsPreamble
+// already drops every one of them up front, and repeating the same DROP
+// again right before the CREATE would just be a no-op duplicate.
+func writeSchema(w io.Writer, e *entity, addDrop bool) error {
 	fmt.Fprintf(w, "-- ----------------------------\n")
 	fmt.Fprintf(w, "-- %s: %s.%s (%s)\n", entityLabel(e), e.Database, e.Name, e.Engine)
 	fmt.Fprintf(w, "-- ----------------------------\n")
 
-	dropKind := "TABLE"
-	if e.isDictionary() {
-		dropKind = "DICTIONARY"
+	isViewOrMV := e.Engine == "View" || e.Engine == "MaterializedView"
+	if addDrop && !isViewOrMV {
+		dropKind := "TABLE"
+		if e.isDictionary() {
+			dropKind = "DICTIONARY"
+		}
+		fmt.Fprintf(w, "DROP %s IF EXISTS %s.%s;\n", dropKind, quoteIdent(e.Database), quoteIdent(e.Name))
 	}
-	fmt.Fprintf(w, "DROP %s IF EXISTS %s.%s;\n", dropKind, quoteIdent(e.Database), quoteIdent(e.Name))
 
 	stmt := strings.TrimSpace(e.CreateQuery)
 	stmt = strings.TrimSuffix(stmt, ";")

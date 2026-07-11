@@ -145,15 +145,20 @@ func (d *Dumper) Dump(ctx context.Context, w io.Writer, cfg *config.Config) erro
 		fmt.Fprintf(w, "-- written before any data, so every view/MV exists before its source\n")
 		fmt.Fprintf(w, "-- table's data streams in below.\n")
 	}
+	if !cfg.AddDropStatement {
+		fmt.Fprintf(w, "-- mode: no DROP statements (see --add-drop-statement in the README).\n")
+		fmt.Fprintf(w, "-- CREATE will fail loudly on any object that already exists at the\n")
+		fmt.Fprintf(w, "-- destination, rather than silently replacing it.\n")
+	}
 	fmt.Fprintln(w)
 
-	if !cfg.SchemaOnly {
+	if !cfg.SchemaOnly && cfg.AddDropStatement {
 		writeDropViewsPreamble(w, cfg.Database, ordered)
 	}
 
 	if cfg.SchemaOnly {
 		for _, e := range ordered {
-			if err := writeSchema(w, e); err != nil {
+			if err := writeSchema(w, e, cfg.AddDropStatement); err != nil {
 				return fmt.Errorf("clickhouse: write schema for %s: %w", e.Name, err)
 			}
 		}
@@ -167,7 +172,7 @@ func (d *Dumper) Dump(ctx context.Context, w io.Writer, cfg *config.Config) erro
 		// followed by its own data, matching the dependency order
 		// (source tables before the views/MVs that read from them).
 		for _, e := range ordered {
-			if err := writeSchema(w, e); err != nil {
+			if err := writeSchema(w, e, cfg.AddDropStatement); err != nil {
 				return fmt.Errorf("clickhouse: write schema for %s: %w", e.Name, err)
 			}
 			if !shouldDumpData(e, cfg.DumpMVData, mvTargets) {
@@ -184,7 +189,7 @@ func (d *Dumper) Dump(ctx context.Context, w io.Writer, cfg *config.Config) erro
 	// every INSERT, so materialized views already exist by the time any
 	// source table's data loads.
 	for _, e := range ordered {
-		if err := writeSchema(w, e); err != nil {
+		if err := writeSchema(w, e, cfg.AddDropStatement); err != nil {
 			return fmt.Errorf("clickhouse: write schema for %s: %w", e.Name, err)
 		}
 	}
