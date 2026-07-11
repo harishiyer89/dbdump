@@ -89,22 +89,29 @@ func dumpCombined(ctx context.Context, d dumper.Dumper, cfg *config.Config) erro
 	}
 	bw := bufio.NewWriter(wc)
 
-	start := time.Now()
-	label := fmt.Sprintf("databases %s", strings.Join(cfg.Databases, ", "))
-	if len(cfg.Databases) == 1 {
-		label = fmt.Sprintf("database %q", cfg.Databases[0])
+	overallStart := time.Now()
+	single := len(cfg.Databases) == 1
+	if single {
+		fmt.Fprintf(os.Stderr, "dumping database %q -> %s...", cfg.Databases[0], actualPath)
+	} else {
+		fmt.Fprintf(os.Stderr, "dumping databases %s -> %s...\n", strings.Join(cfg.Databases, ", "), actualPath)
 	}
-	fmt.Fprintf(os.Stderr, "dumping %s -> %s...\n", label, actualPath)
 
 	var dumpErr error
 	for i, dbName := range cfg.Databases {
 		if i > 0 {
 			fmt.Fprintf(bw, "\n\n-- ================================================================\n\n")
 		}
+		if !single {
+			fmt.Fprintf(os.Stderr, "dumping %s...", dbName)
+		}
+		dbStart := time.Now()
 		cfg.Database = dbName
 		if dumpErr = d.Dump(ctx, bw, cfg); dumpErr != nil {
+			fmt.Fprintln(os.Stderr)
 			break
 		}
+		fmt.Fprintf(os.Stderr, " done in %s\n", time.Since(dbStart).Round(time.Millisecond))
 	}
 
 	flushErr := bw.Flush()
@@ -120,13 +127,15 @@ func dumpCombined(ctx context.Context, d dumper.Dumper, cfg *config.Config) erro
 		return fmt.Errorf("finalize output file: %w", closeErr)
 	}
 
-	fmt.Fprintf(os.Stderr, "done in %s -> %s\n", time.Since(start).Round(time.Millisecond), actualPath)
+	if !single {
+		fmt.Fprintf(os.Stderr, "done in %s -> %s\n", time.Since(overallStart).Round(time.Millisecond), actualPath)
+	}
 	return nil
 }
 
 // dumpSplit writes each database in cfg.Databases to its own output file.
 func dumpSplit(ctx context.Context, d dumper.Dumper, cfg *config.Config) error {
-	start := time.Now()
+	overallStart := time.Now()
 
 	for _, dbName := range cfg.Databases {
 		cfg.Database = dbName
@@ -138,22 +147,28 @@ func dumpSplit(ctx context.Context, d dumper.Dumper, cfg *config.Config) error {
 		}
 		bw := bufio.NewWriter(wc)
 
-		fmt.Fprintf(os.Stderr, "dumping database %q -> %s...\n", dbName, actualPath)
+		fmt.Fprintf(os.Stderr, "dumping database %q -> %s...", dbName, actualPath)
+		dbStart := time.Now()
 		dumpErr := d.Dump(ctx, bw, cfg)
 		flushErr := bw.Flush()
 		closeErr := wc.Close()
 
 		if dumpErr != nil {
+			fmt.Fprintln(os.Stderr)
 			return fmt.Errorf("database %q: %w", dbName, dumpErr)
 		}
 		if flushErr != nil {
+			fmt.Fprintln(os.Stderr)
 			return fmt.Errorf("flush output file for database %q: %w", dbName, flushErr)
 		}
 		if closeErr != nil {
+			fmt.Fprintln(os.Stderr)
 			return fmt.Errorf("finalize output file for database %q: %w", dbName, closeErr)
 		}
+
+		fmt.Fprintf(os.Stderr, " done in %s\n", time.Since(dbStart).Round(time.Millisecond))
 	}
 
-	fmt.Fprintf(os.Stderr, "done in %s\n", time.Since(start).Round(time.Millisecond))
+	fmt.Fprintf(os.Stderr, "done in %s\n", time.Since(overallStart).Round(time.Millisecond))
 	return nil
 }

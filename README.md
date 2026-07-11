@@ -42,6 +42,14 @@ short aliases.
 | `--compress` | `-c` | Compress the output as it's written: `none`, `gzip`, `zip` (default `none`) |
 | `--output` | `-o` | Output file path (default `<database>_<timestamp>.sql`, with `.gz`/`.zip` appended automatically when `--compress` is set, and `_<database>` inserted per file when splitting a multi-database dump) |
 
+Two more flags exist outside the table above because they short-circuit
+before any of the flags above are even parsed:
+
+| Flag | Alias | Description |
+|---|---|---|
+| `--help` | `-h` | Print full usage (grouped flags, the raw flag list, and examples) and exit. Also shown for a bare `dbdump` with no arguments. |
+| `--version` | `-v` | Print the build's version, commit, and build date, and exit |
+
 ## Examples
 
 ```sh
