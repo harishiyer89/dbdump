@@ -322,7 +322,8 @@ Connection:
   --port-number, -pn       Port to connect on (default depends on --database-type)
   --database-type, -dt     clickhouse | postgres | mysql (default "clickhouse")
   --list-databases, -ld    List databases available on the server and exit (no dump is taken;
-                           --database is not required with this flag)
+                           --database is not required with this flag; system/information_schema/
+                           default are always omitted)
 
 Dump behavior:
   --schema-only, -so       Dump only CREATE statements, no data

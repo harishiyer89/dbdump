@@ -80,6 +80,13 @@ then exits without dumping anything. `--database` is not required with
 this flag. Useful for discovering what's available before deciding what to
 pass to `-db`.
 
+ClickHouse-managed databases that are never a meaningful dump target are
+always omitted: `system`, `information_schema`/`INFORMATION_SCHEMA`, and
+`default` (ClickHouse's own scratch database, created on every install).
+There's no flag to include them -- if you keep real tables in `default`,
+pass `-db=default` directly; it works fine as a dump target even though it
+doesn't show up in the `-ld` listing.
+
 ## How dependency ordering works (ClickHouse)
 
 ClickHouse's `system.tables.dependencies_table` column only tracks one

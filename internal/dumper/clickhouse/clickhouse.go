@@ -69,8 +69,20 @@ func (d *Dumper) Close() error {
 	return d.conn.Close()
 }
 
-// ListDatabases returns every database name visible on the connected
-// server, in the order ClickHouse's system.databases reports them.
+// internalDatabases are ClickHouse-managed databases that are never
+// meaningful dump targets, so --list-databases omits them.
+var internalDatabases = map[string]bool{
+	"system":             true,
+	"information_schema": true,
+	"INFORMATION_SCHEMA": true,
+	"default":            true,
+}
+
+// ListDatabases returns every non-internal database name visible on the
+// connected server, in the order ClickHouse's system.databases reports
+// them. "system", "information_schema"/"INFORMATION_SCHEMA", and
+// "default" are always ClickHouse-managed (or its default scratch
+// database) rather than a real dump target, so they're filtered out.
 func (d *Dumper) ListDatabases(ctx context.Context) ([]string, error) {
 	if d.conn == nil {
 		return nil, fmt.Errorf("clickhouse: not connected")
@@ -87,6 +99,9 @@ func (d *Dumper) ListDatabases(ctx context.Context) ([]string, error) {
 		var name string
 		if err := rows.Scan(&name); err != nil {
 			return nil, fmt.Errorf("scan system.databases row: %w", err)
+		}
+		if internalDatabases[name] {
+			continue
 		}
 		names = append(names, name)
 	}
