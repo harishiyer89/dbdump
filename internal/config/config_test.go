@@ -134,6 +134,56 @@ func TestParse_DataOnlyAlone(t *testing.T) {
 	}
 }
 
+func TestParse_FormatNativeRequiresDataOnly(t *testing.T) {
+	_, err := Parse([]string{"-db=analytics", "-un=default", "-fmt=native"})
+	if err == nil {
+		t.Fatal("expected an error when --format=native is set without --data-only")
+	}
+}
+
+func TestParse_FormatNativeWithDataOnly(t *testing.T) {
+	cfg, err := Parse([]string{"-db=analytics", "-un=default", "-do", "-fmt=native"})
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if cfg.Format != FormatNative {
+		t.Errorf("Format = %q, want %q", cfg.Format, FormatNative)
+	}
+	if cfg.HTTPPort != 8123 {
+		t.Errorf("HTTPPort = %d, want default 8123", cfg.HTTPPort)
+	}
+	if !strings.HasPrefix(cfg.Output, "dbdump_native_") {
+		t.Errorf("expected default native output to be a directory named dbdump_native_..., got %q", cfg.Output)
+	}
+}
+
+func TestParse_FormatDefaultsToSQL(t *testing.T) {
+	cfg, err := Parse([]string{"-db=analytics", "-un=default"})
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if cfg.Format != FormatSQL {
+		t.Errorf("Format = %q, want %q", cfg.Format, FormatSQL)
+	}
+}
+
+func TestParse_InvalidFormat(t *testing.T) {
+	_, err := Parse([]string{"-db=analytics", "-un=default", "-do", "-fmt=parquet"})
+	if err == nil {
+		t.Fatal("expected an error for an unsupported --format value")
+	}
+}
+
+func TestParse_CustomHTTPPort(t *testing.T) {
+	cfg, err := Parse([]string{"-db=analytics", "-un=default", "-do", "-fmt=native", "-hport=8124"})
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if cfg.HTTPPort != 8124 {
+		t.Errorf("HTTPPort = %d, want 8124", cfg.HTTPPort)
+	}
+}
+
 func TestParse_DatabaseAll(t *testing.T) {
 	cases := []string{"all", "ALL", "All", " all "}
 	for _, raw := range cases {

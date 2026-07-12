@@ -81,6 +81,15 @@ func (d *Dumper) reconnect(ctx context.Context, cfg *config.Config) error {
 	return d.Connect(ctx, cfg)
 }
 
+// Exec runs a single DDL/DML statement, for `dbdump restore` replaying a
+// schema.sql's CREATE statements.
+func (d *Dumper) Exec(ctx context.Context, statement string) error {
+	if d.conn == nil {
+		return fmt.Errorf("clickhouse: not connected")
+	}
+	return d.conn.Exec(ctx, statement)
+}
+
 // internalDatabases are ClickHouse-managed databases that are never
 // meaningful dump targets, so --list-databases omits them.
 var internalDatabases = map[string]bool{

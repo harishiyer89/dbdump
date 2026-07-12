@@ -33,6 +33,16 @@ const (
 	CompressionZip  Compression = "zip"
 )
 
+// Format identifies how data rows are written.
+type Format string
+
+const (
+	FormatSQL    Format = "sql"    // portable INSERT statements
+	FormatNative Format = "native" // ClickHouse's own wire format; fastest, ClickHouse-only
+)
+
+const defaultHTTPPort = 8123
+
 // Config holds all settings for a single dump run.
 type Config struct {
 	// Database is the database currently being dumped. For a multi-database
@@ -51,6 +61,7 @@ type Config struct {
 	Password     string
 	Hostname     string
 	Port         int
+	HTTPPort     int // used only by --format=native, for raw Native-format streaming
 	DatabaseType DatabaseType
 
 	SchemaOnly       bool
@@ -68,6 +79,7 @@ type Config struct {
 
 	Output      string
 	Compression Compression
+	Format      Format
 }
 
 // Parse reads args (excluding the program name) into a Config, applying
@@ -107,6 +119,10 @@ func Parse(args []string) (*Config, error) {
 	fs.IntVar(&port, "port-number", 0, "Port the database server listens on (defaults per --database-type)")
 	fs.IntVar(&port2, "pn", 0, "Alias for --port-number")
 
+	var httpPort, httpPort2 int
+	fs.IntVar(&httpPort, "http-port", 0, "HTTP port for --format=native's raw data streaming (default 8123); the native TCP port above is still used for introspection")
+	fs.IntVar(&httpPort2, "hport", 0, "Alias for --http-port")
+
 	var dbType, dbType2 string
 	fs.StringVar(&dbType, "database-type", string(ClickHouse), "Type of the target database: clickhouse, postgres, or mysql")
 	fs.StringVar(&dbType2, "dt", "", "Alias for --database-type")
@@ -118,6 +134,10 @@ func Parse(args []string) (*Config, error) {
 	var dataOnly, dataOnly2 bool
 	fs.BoolVar(&dataOnly, "data-only", false, "Dump only INSERT statements, no CREATE/DROP (assumes schema already exists at the destination)")
 	fs.BoolVar(&dataOnly2, "do", false, "Alias for --data-only")
+
+	var format, format2 string
+	fs.StringVar(&format, "format", string(FormatSQL), "Data format: sql (portable INSERT statements) or native (ClickHouse's own wire format, fastest but ClickHouse-only; requires --data-only, paired with a separate --schema-only SQL dump)")
+	fs.StringVar(&format2, "fmt", "", "Alias for --format")
 
 	var splitInsert, splitInsert2 bool
 	fs.BoolVar(&splitInsert, "split-insert", false, "Group row data into multi-row INSERT statements")
@@ -217,6 +237,20 @@ func Parse(args []string) (*Config, error) {
 	if p := firstNonZeroInt(port2, port); p != 0 {
 		cfg.Port = p
 	}
+	cfg.HTTPPort = firstNonZeroInt(httpPort2, httpPort)
+	if cfg.HTTPPort == 0 {
+		cfg.HTTPPort = defaultHTTPPort
+	}
+
+	formatRaw := strings.ToLower(strings.TrimSpace(firstNonEmpty(format2, format)))
+	switch formatRaw {
+	case "", "sql":
+		cfg.Format = FormatSQL
+	case "native":
+		cfg.Format = FormatNative
+	default:
+		return nil, fmt.Errorf("invalid --format value %q: must be sql or native", formatRaw)
+	}
 
 	dcRaw := firstNonEmpty(dataCompact2, dataCompact)
 	compact, err := parseBool(dcRaw)
@@ -279,6 +313,10 @@ func (c *Config) applyDefaultsAndValidate() error {
 		return fmt.Errorf("--schema-only and --data-only are mutually exclusive")
 	}
 
+	if c.Format == FormatNative && !c.DataOnly {
+		return fmt.Errorf("--format=native requires --data-only (Native-format files carry data only, no schema; pair with a separate --schema-only SQL dump)")
+	}
+
 	if c.Port == 0 {
 		c.Port = defaultPorts[c.DatabaseType]
 	}
@@ -297,6 +335,10 @@ func (c *Config) applyDefaultsAndValidate() error {
 	if c.Output == "" && !c.ListDatabases {
 		ts := time.Now().Format("20060102_150405")
 		switch {
+		case c.Format == FormatNative:
+			// A directory, not a file: one <table>.native per table,
+			// nested per database for a multi-database run.
+			c.Output = fmt.Sprintf("dbdump_native_%s", ts)
 		case len(c.Databases) == 1:
 			c.Output = fmt.Sprintf("%s_%s.sql", c.Databases[0], ts)
 		case c.SplitDumpPerDatabase:
@@ -384,6 +426,7 @@ Connection:
   --password, -pw          Password to connect with
   --hostname, -hn          Host/IP of the database server (default "localhost")
   --port-number, -pn       Port to connect on (default depends on --database-type)
+  --http-port, -hport      HTTP port for --format=native's raw data streaming (default 8123)
   --database-type, -dt     clickhouse | postgres | mysql (default "clickhouse")
   --list-databases, -ld    List databases available on the server and exit (no dump is taken;
                            --database is not required with this flag; system/information_schema/
@@ -393,6 +436,10 @@ Dump behavior:
   --schema-only, -so       Dump only CREATE statements, no data
   --data-only, -do         Dump only INSERT statements, no CREATE/DROP (assumes schema
                            already exists at the destination)
+  --format, -fmt           sql (portable INSERT statements, default) | native (ClickHouse's
+                           own wire format, fastest but ClickHouse-only; requires --data-only,
+                           pair with a separate --schema-only SQL dump; writes one file per
+                           table into a directory instead of one .sql file -- see README)
   --add-drop-statement, -ads  Precede each CREATE with DROP ... IF EXISTS (default false:
                            CREATE fails loudly on a conflict instead of silently replacing it)
   --split-insert, -si      Group row data into multi-row INSERT statements

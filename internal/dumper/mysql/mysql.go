@@ -31,4 +31,16 @@ func (d *Dumper) ListDatabases(ctx context.Context) ([]string, error) {
 	return nil, fmt.Errorf("database type %q is not implemented yet", config.MySQL)
 }
 
+func (d *Dumper) DumpNative(ctx context.Context, outputDir string, cfg *config.Config) ([]string, error) {
+	return nil, fmt.Errorf("database type %q is not implemented yet", config.MySQL)
+}
+
+func (d *Dumper) Exec(ctx context.Context, statement string) error {
+	return fmt.Errorf("database type %q is not implemented yet", config.MySQL)
+}
+
+func (d *Dumper) RestoreNative(ctx context.Context, cfg *config.Config, database, table, path string) error {
+	return fmt.Errorf("database type %q is not implemented yet", config.MySQL)
+}
+
 func (d *Dumper) Close() error { return nil }

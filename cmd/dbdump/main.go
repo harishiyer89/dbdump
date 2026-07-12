@@ -35,6 +35,9 @@ func run(args []string) error {
 		fmt.Println(versionString())
 		return nil
 	}
+	if len(args) > 0 && args[0] == "restore" {
+		return runRestore(args[1:])
+	}
 
 	cfg, err := config.Parse(args)
 	if err != nil {
@@ -71,6 +74,10 @@ func run(args []string) error {
 		fmt.Fprintf(os.Stderr, "--database=all resolved to %d database(s): %s\n", len(names), strings.Join(names, ", "))
 	}
 
+	if cfg.Format == config.FormatNative {
+		return dumpNative(ctx, d, cfg)
+	}
+
 	// A single database, or multiple databases explicitly combined into
 	// one file, both just mean "everything in one output file" -- the
 	// loop is a no-op wrapper for the single-database case, which keeps
@@ -79,6 +86,31 @@ func run(args []string) error {
 		return dumpCombined(ctx, d, cfg)
 	}
 	return dumpSplit(ctx, d, cfg)
+}
+
+// dumpNative writes each database in cfg.Databases as Native-format files
+// (one per table) into cfg.Output/<database>/, via Dumper.DumpNative.
+func dumpNative(ctx context.Context, d dumper.Dumper, cfg *config.Config) error {
+	overallStart := time.Now()
+	totalFiles := 0
+
+	for _, dbName := range cfg.Databases {
+		cfg.Database = dbName
+		fmt.Fprintf(os.Stderr, "dumping database %q (native) -> %s/%s/...", dbName, cfg.Output, dbName)
+		dbStart := time.Now()
+
+		files, err := d.DumpNative(ctx, cfg.Output, cfg)
+		if err != nil {
+			fmt.Fprintln(os.Stderr)
+			return fmt.Errorf("database %q: %w", dbName, err)
+		}
+
+		totalFiles += len(files)
+		fmt.Fprintf(os.Stderr, " %d file(s) in %s\n", len(files), time.Since(dbStart).Round(time.Millisecond))
+	}
+
+	fmt.Fprintf(os.Stderr, "done in %s -> %s (%d file(s) total)\n", time.Since(overallStart).Round(time.Millisecond), cfg.Output, totalFiles)
+	return nil
 }
 
 func listDatabases(ctx context.Context, d dumper.Dumper) error {

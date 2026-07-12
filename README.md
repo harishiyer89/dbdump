@@ -33,10 +33,12 @@ short aliases.
 | `--password` | `-pw` | Password to connect with |
 | `--hostname` | `-hn` | Host/IP of the database server (default `localhost`) |
 | `--port-number` | `-pn` | Port to connect on (default `9000` for ClickHouse, `5432` for Postgres, `3306` for MySQL) |
+| `--http-port` | `-hport` | HTTP port for `--format=native`'s raw data streaming (default `8123`) |
 | `--database-type` | `-dt` | `clickhouse` \| `postgres` \| `mysql` (default `clickhouse`) |
 | `--list-databases` | `-ld` | List databases available on the server and exit; no dump is taken, `--database` isn't required |
 | `--schema-only` | `-so` | Dump only `CREATE` statements, no data |
 | `--data-only` | `-do` | Dump only `INSERT` statements, no `CREATE`/`DROP` (assumes schema already exists at the destination) -- mutually exclusive with `--schema-only` |
+| `--format` | `-fmt` | `sql` (portable `INSERT` statements, default) \| `native` (ClickHouse's own wire format, fastest but ClickHouse-only; requires `--data-only` -- see below) |
 | `--add-drop-statement` | `-ads` | Precede each `CREATE` with `DROP ... IF EXISTS` (default `false` -- see below) |
 | `--split-insert` | `-si` | Group row data into multi-row `INSERT` statements |
 | `--split-insert-size` | `-sis` | Rows per multi-row `INSERT` (default 100; passing this implies `--split-insert`) |
@@ -71,6 +73,14 @@ dbdump -db=analytics,billing,logs -un=default -pw=secret
 
 # Multiple databases -> combined into a single file
 dbdump -db=analytics,billing -un=default -pw=secret -sdpd=false -o=combined.sql
+
+# Fastest possible dump (ClickHouse-only): structure as SQL, data as Native format
+dbdump -db=analytics -un=default -pw=secret -so -o=schema.sql
+dbdump -db=analytics -un=default -pw=secret -do -fmt=native -o=native_dump/
+
+# ...and restoring that pair into another ClickHouse server
+dbdump restore -un=default -pw=secret -hn=10.0.0.6 \
+  --schema=schema.sql --data-dir=native_dump/
 ```
 
 Run `dbdump` with no arguments for the full flag reference and more examples.
@@ -221,6 +231,59 @@ default `--dump-mv-data=false`, a materialized view's own data is still
 never dumped explicitly, since the point of this pairing is to let the
 already-loaded MV's trigger do that work.
 
+## Fastest dumps: `--format=native` and `dbdump restore`
+
+`--format=native` (with `-do`) writes each table's data in ClickHouse's
+own `Native` wire format instead of `INSERT` statements -- one
+`<table>.native` file per table, under `<output>/<database>/`. This is
+dramatically faster and produces much smaller files (roughly 4x smaller
+and 3x+ faster in local testing on a 2M-row table, and the gap widens on
+bigger tables) than the SQL path, because there's almost no client-side
+work to do: `Native` is close to a raw byte copy of what already flows
+over the wire, with no per-row scanning, reflection, or text formatting.
+That speed has real costs, though: the output isn't SQL, isn't portable
+to anything but ClickHouse, and isn't human-readable. Use `--format=sql`
+(the default) when portability or readability matters more than raw
+speed; use `native` for ClickHouse-to-ClickHouse migrations where it
+doesn't.
+
+Because `Native`-format files carry no schema, `--format=native` requires
+`--data-only` and is meant to be paired with a separate `--schema-only`
+SQL dump, exactly like the `--schema-only`/`--data-only` pairing above --
+the same live-trigger repopulation story for materialized views applies
+here too.
+
+**Chunking works differently here than in the SQL path.** The SQL path
+paginates a large table by cursor (`WHERE key > last_seen_value`), which
+requires decoding each chunk's last row to build the next chunk's query --
+impossible here, since the whole point is *not* decoding the bytes.
+Instead, tables with a usable sorting key are split into a fixed set of
+non-overlapping ranges computed once up front, by sampling the key at
+evenly-spaced offsets (`ORDER BY key LIMIT 1 OFFSET n`) rather than
+scanning any actual data. Each range is fetched independently and
+appended to the file; multiple `Native`-format query results concatenate
+into one valid, replayable stream (verified live). Since ranges don't
+depend on each other, a failed range is trivially safe to retry --
+same static bounds, same query, no cursor state to corrupt. `--fetch-batch-size`
+and `--fetch-retries` apply the same way they do for the SQL path.
+
+**Restoring** a `--format=native` dump isn't a single-file SQL replay --
+`Native` files need `INSERT INTO table FORMAT Native`, not a generic SQL
+client. `dbdump restore` handles both halves of the pair:
+
+```sh
+dbdump restore -un=default -pw=secret -hn=<host> \
+  --schema=schema.sql --data-dir=native_dump/
+```
+
+`--schema` and `--data-dir` can be passed independently (schema-only or
+data-only restore) or together. `--schema` is applied first, over the
+native TCP protocol; `--data-dir` is walked for `<database>/<table>.native`
+files (the exact layout `--format=native` writes) and each one loaded via
+an HTTP `INSERT ... FORMAT Native`, streamed from disk rather than read
+into memory first. Run `dbdump restore` with no arguments for its full
+flag reference.
+
 ## Data dump semantics (ClickHouse)
 
 - Plain `View`s have no storage of their own and are never dumped with data.
@@ -294,6 +357,11 @@ per-chunk compression work happens as data streams in.
   original snapshot, depending on the relative load order of those tables
   during replay (see the `--dump-mv-data` section above). Use
   `--dump-mv-data=true` for databases with join-based materialized views.
+- `--format=native`'s range splitting is based on offset-sampled key
+  values, not exact quantiles, so ranges on heavily skewed data (a few
+  key values with disproportionately many rows) can end up noticeably
+  uneven in size. This doesn't affect correctness -- every row still
+  lands in exactly one range -- only how evenly the work is split.
 
 ## Development
 
