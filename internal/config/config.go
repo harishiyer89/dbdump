@@ -48,6 +48,7 @@ type Config struct {
 	DatabaseType DatabaseType
 
 	SchemaOnly       bool
+	DataOnly         bool
 	SplitInsert      bool
 	SplitInsertSize  int
 	DataCompact      bool
@@ -108,6 +109,10 @@ func Parse(args []string) (*Config, error) {
 	fs.BoolVar(&schemaOnly, "schema-only", false, "Dump only CREATE statements (tables, views, materialized views, etc.), no data")
 	fs.BoolVar(&schemaOnly2, "so", false, "Alias for --schema-only")
 
+	var dataOnly, dataOnly2 bool
+	fs.BoolVar(&dataOnly, "data-only", false, "Dump only INSERT statements, no CREATE/DROP (assumes schema already exists at the destination)")
+	fs.BoolVar(&dataOnly2, "do", false, "Alias for --data-only")
+
 	var splitInsert, splitInsert2 bool
 	fs.BoolVar(&splitInsert, "split-insert", false, "Group row data into multi-row INSERT statements")
 	fs.BoolVar(&splitInsert2, "si", false, "Alias for --split-insert")
@@ -164,6 +169,7 @@ func Parse(args []string) (*Config, error) {
 	cfg.Hostname = firstNonEmpty(hostname2, hostname)
 	cfg.DatabaseType = DatabaseType(strings.ToLower(firstNonEmpty(dbType2, dbType)))
 	cfg.SchemaOnly = schemaOnly || schemaOnly2
+	cfg.DataOnly = dataOnly || dataOnly2
 	cfg.SplitInsert = splitInsert || splitInsert2
 	cfg.ListDatabases = listDatabases || listDatabases2
 	cfg.Output = firstNonEmpty(output2, output)
@@ -250,6 +256,10 @@ func (c *Config) applyDefaultsAndValidate() error {
 
 	if !c.ListDatabases && len(c.Databases) == 0 {
 		return fmt.Errorf("--database (or -db) is required")
+	}
+
+	if c.SchemaOnly && c.DataOnly {
+		return fmt.Errorf("--schema-only and --data-only are mutually exclusive")
 	}
 
 	if c.Port == 0 {
@@ -363,6 +373,8 @@ Connection:
 
 Dump behavior:
   --schema-only, -so       Dump only CREATE statements, no data
+  --data-only, -do         Dump only INSERT statements, no CREATE/DROP (assumes schema
+                           already exists at the destination)
   --add-drop-statement, -ads  Precede each CREATE with DROP ... IF EXISTS (default false:
                            CREATE fails loudly on a conflict instead of silently replacing it)
   --split-insert, -si      Group row data into multi-row INSERT statements
@@ -396,6 +408,11 @@ Examples:
 
   # Schema only, no data
   dbdump -db=analytics -un=default -pw=secret -so
+
+  # Load structure first, then data separately (data-only relies on the
+  # schema-only dump's materialized views already existing at the destination)
+  dbdump -db=analytics -un=default -pw=secret -so -o=schema.sql
+  dbdump -db=analytics -un=default -pw=secret -do -o=data.sql
 
   # Pretty-printed data in multi-row INSERTs of 200 rows each
   dbdump -db=analytics -un=default -pw=secret -si -sis=200 -dc=false

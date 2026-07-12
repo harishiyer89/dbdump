@@ -114,6 +114,26 @@ func TestParse_DatabaseStillRequiredWithoutListDatabases(t *testing.T) {
 	}
 }
 
+func TestParse_SchemaOnlyAndDataOnlyMutuallyExclusive(t *testing.T) {
+	_, err := Parse([]string{"-db=analytics", "-un=default", "-so", "-do"})
+	if err == nil {
+		t.Fatal("expected an error when both -so and -do are set")
+	}
+}
+
+func TestParse_DataOnlyAlone(t *testing.T) {
+	cfg, err := Parse([]string{"-db=analytics", "-un=default", "-do"})
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if !cfg.DataOnly {
+		t.Error("expected DataOnly to be true")
+	}
+	if cfg.SchemaOnly {
+		t.Error("expected SchemaOnly to remain false")
+	}
+}
+
 func TestParse_SplitDumpPerDatabaseDefaultsTrue(t *testing.T) {
 	cfg, err := Parse([]string{"-db=a,b", "-un=default"})
 	if err != nil {

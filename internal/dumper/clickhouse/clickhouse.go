@@ -148,23 +148,27 @@ func (d *Dumper) Dump(ctx context.Context, w io.Writer, cfg *config.Config) erro
 	if cfg.SchemaOnly {
 		fmt.Fprintf(w, "-- mode: schema-only\n")
 	}
+	if cfg.DataOnly {
+		fmt.Fprintf(w, "-- mode: data-only (assumes schema, including any materialized views,\n")
+		fmt.Fprintf(w, "-- already exists at the destination)\n")
+	}
 	if len(cyclic) > 0 {
 		fmt.Fprintf(w, "-- warning: dependency cycle detected among: %v (order falls back to alphabetical for these)\n", cyclic)
 	}
-	if !cfg.DumpMVData && !cfg.SchemaOnly {
+	if !cfg.DumpMVData && !cfg.SchemaOnly && !cfg.DataOnly {
 		fmt.Fprintf(w, "-- mode: materialized view data is repopulated live via triggers, not\n")
 		fmt.Fprintf(w, "-- explicitly dumped (see --dump-mv-data in the README). All schema is\n")
 		fmt.Fprintf(w, "-- written before any data, so every view/MV exists before its source\n")
 		fmt.Fprintf(w, "-- table's data streams in below.\n")
 	}
-	if !cfg.AddDropStatement {
+	if !cfg.AddDropStatement && !cfg.DataOnly {
 		fmt.Fprintf(w, "-- mode: no DROP statements (see --add-drop-statement in the README).\n")
 		fmt.Fprintf(w, "-- CREATE will fail loudly on any object that already exists at the\n")
 		fmt.Fprintf(w, "-- destination, rather than silently replacing it.\n")
 	}
 	fmt.Fprintln(w)
 
-	if !cfg.SchemaOnly && cfg.AddDropStatement {
+	if !cfg.SchemaOnly && !cfg.DataOnly && cfg.AddDropStatement {
 		writeDropViewsPreamble(w, cfg.Database, ordered)
 	}
 
@@ -178,6 +182,21 @@ func (d *Dumper) Dump(ctx context.Context, w io.Writer, cfg *config.Config) erro
 	}
 
 	mvTargets := mvTargetSet(ordered)
+
+	if cfg.DataOnly {
+		// No schema at all -- just the data, in the same dependency
+		// order as every other mode, and using the same rules for which
+		// entities' data gets written (see shouldDumpData).
+		for _, e := range ordered {
+			if !shouldDumpData(e, cfg.DumpMVData, mvTargets) {
+				continue
+			}
+			if err := writeData(ctx, d, w, e, cfg); err != nil {
+				return fmt.Errorf("clickhouse: write data for %s: %w", e.Name, err)
+			}
+		}
+		return nil
+	}
 
 	if cfg.DumpMVData {
 		// Exact-snapshot mode: each entity's schema is immediately

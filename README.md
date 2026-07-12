@@ -33,6 +33,7 @@ short aliases.
 | `--database-type` | `-dt` | `clickhouse` \| `postgres` \| `mysql` (default `clickhouse`) |
 | `--list-databases` | `-ld` | List databases available on the server and exit; no dump is taken, `--database` isn't required |
 | `--schema-only` | `-so` | Dump only `CREATE` statements, no data |
+| `--data-only` | `-do` | Dump only `INSERT` statements, no `CREATE`/`DROP` (assumes schema already exists at the destination) -- mutually exclusive with `--schema-only` |
 | `--add-drop-statement` | `-ads` | Precede each `CREATE` with `DROP ... IF EXISTS` (default `false` -- see below) |
 | `--split-insert` | `-si` | Group row data into multi-row `INSERT` statements |
 | `--split-insert-size` | `-sis` | Rows per multi-row `INSERT` (default 100; passing this implies `--split-insert`) |
@@ -187,6 +188,29 @@ database is always dropped in an upfront preamble before any table is
 touched, so a destination that already has these objects defined (e.g.
 re-running a dump against a previously-loaded database) can't leave an old
 trigger running during the reload.
+
+## Splitting structure and data: `--schema-only`/`-so` and `--data-only`/`-do`
+
+Mutually exclusive. `--schema-only` writes every `CREATE` (and `DROP`, if
+`--add-drop-statement` is set) with no `INSERT` statements at all.
+`--data-only` is the mirror image: every `INSERT`, no `CREATE`/`DROP`,
+on the assumption that the schema (including any materialized views)
+already exists at the destination.
+
+This pairs naturally with the default `--dump-mv-data=false` behavior
+above: load a `--schema-only` dump first (creating every materialized
+view), then a `--data-only` dump of the same database second -- as the
+source tables' rows are inserted, the materialized views that already
+exist trigger and populate their targets live, exactly as if you'd run
+a single combined dump. Verified live: a `--schema-only` dump loaded into
+an empty database, followed by a `--data-only` dump of the same source,
+reproduced the source's materialized view output exactly.
+
+`--data-only` uses the same rules as every other mode for which
+entities' data gets written (see `--dump-mv-data` above) -- with the
+default `--dump-mv-data=false`, a materialized view's own data is still
+never dumped explicitly, since the point of this pairing is to let the
+already-loaded MV's trigger do that work.
 
 ## Data dump semantics (ClickHouse)
 
