@@ -136,7 +136,12 @@ func (d *Dumper) Dump(ctx context.Context, w io.Writer, cfg *config.Config) erro
 		return fmt.Errorf("clickhouse: introspect database %q: %w", cfg.Database, err)
 	}
 	if len(entities) == 0 {
+		fmt.Fprintf(w, "-- dbdump: ClickHouse dump of database %q\n", cfg.Database)
 		fmt.Fprintf(w, "-- database %q has no tables, views, or dictionaries\n", cfg.Database)
+		if !cfg.DataOnly {
+			fmt.Fprintln(w)
+			fmt.Fprintf(w, "CREATE DATABASE IF NOT EXISTS %s;\n", quoteIdent(cfg.Database))
+		}
 		return nil
 	}
 
@@ -167,6 +172,10 @@ func (d *Dumper) Dump(ctx context.Context, w io.Writer, cfg *config.Config) erro
 		fmt.Fprintf(w, "-- destination, rather than silently replacing it.\n")
 	}
 	fmt.Fprintln(w)
+
+	if !cfg.DataOnly {
+		fmt.Fprintf(w, "CREATE DATABASE IF NOT EXISTS %s;\n\n", quoteIdent(cfg.Database))
+	}
 
 	if !cfg.SchemaOnly && !cfg.DataOnly && cfg.AddDropStatement {
 		writeDropViewsPreamble(w, cfg.Database, ordered)

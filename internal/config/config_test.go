@@ -134,6 +134,34 @@ func TestParse_DataOnlyAlone(t *testing.T) {
 	}
 }
 
+func TestParse_DatabaseAll(t *testing.T) {
+	cases := []string{"all", "ALL", "All", " all "}
+	for _, raw := range cases {
+		t.Run(raw, func(t *testing.T) {
+			cfg, err := Parse([]string{"-db=" + raw, "-un=default"})
+			if err != nil {
+				t.Fatalf("Parse(-db=%q): %v", raw, err)
+			}
+			if !cfg.AllDatabases {
+				t.Errorf("expected AllDatabases to be true for -db=%q", raw)
+			}
+			if len(cfg.Databases) != 0 {
+				t.Errorf("expected Databases to be empty (resolved later), got %v", cfg.Databases)
+			}
+			if cfg.Output == "" {
+				t.Error("expected a non-empty default output path")
+			}
+		})
+	}
+}
+
+func TestParse_DatabaseAllCombinedWithOthersIsAnError(t *testing.T) {
+	_, err := Parse([]string{"-db=all,analytics", "-un=default"})
+	if err == nil {
+		t.Fatal("expected an error when -db=all is combined with other database names")
+	}
+}
+
 func TestParse_SplitDumpPerDatabaseDefaultsTrue(t *testing.T) {
 	cfg, err := Parse([]string{"-db=a,b", "-un=default"})
 	if err != nil {

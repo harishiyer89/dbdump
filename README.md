@@ -4,7 +4,10 @@ A dependency-ordered database dump utility. Connects to a database, introspects
 its schema, and writes a single `.sql` file containing `CREATE` statements
 (and, unless `-so`/`--schema-only` is set, `INSERT` statements) ordered so
 that every table is created before any view or materialized view that
-depends on it.
+depends on it. Every dump (other than `--data-only`, which assumes the
+destination already has one) opens with `CREATE DATABASE IF NOT EXISTS`,
+so replaying it works against a destination that doesn't have the
+database at all yet, not just one that's merely missing tables.
 
 Currently implemented: **ClickHouse** (native TCP protocol). Postgres and
 MySQL are wired into the CLI and backend registry but not yet implemented.
@@ -25,7 +28,7 @@ short aliases.
 
 | Flag | Alias | Description |
 |---|---|---|
-| `--database` | `-db` | Name of the database to dump; comma-separated for multiple (`-db=a,b,c`) (required unless `--list-databases` is set) |
+| `--database` | `-db` | Name of the database to dump; comma-separated for multiple (`-db=a,b,c`), or `all` to dump every database on the server (required unless `--list-databases` is set) |
 | `--username` | `-un` | Username to connect with (required) |
 | `--password` | `-pw` | Password to connect with |
 | `--hostname` | `-hn` | Host/IP of the database server (default `localhost`) |
@@ -84,6 +87,12 @@ its own output file, named by inserting `_<database>` before the
 extension of `--output` (or the computed default). With `-sdpd=false`,
 every database is written into a single combined file, one after another,
 separated by a comment divider.
+
+`-db=all` dumps every database on the server, resolved the same way as
+`--list-databases` (so `system`/`information_schema`/`default` are
+excluded there too). Since the list isn't known until after connecting,
+`dbdump` prints what it resolved to before dumping anything. `all` can't
+be combined with other database names (`-db=all,analytics` is rejected).
 
 ## `--list-databases`/`-ld`
 

@@ -59,6 +59,18 @@ func run(args []string) error {
 		return listDatabases(ctx, d)
 	}
 
+	if cfg.AllDatabases {
+		names, err := d.ListDatabases(ctx)
+		if err != nil {
+			return fmt.Errorf("resolve --database=all: %w", err)
+		}
+		if len(names) == 0 {
+			return fmt.Errorf("--database=all: no databases found on the server")
+		}
+		cfg.Databases = names
+		fmt.Fprintf(os.Stderr, "--database=all resolved to %d database(s): %s\n", len(names), strings.Join(names, ", "))
+	}
+
 	// A single database, or multiple databases explicitly combined into
 	// one file, both just mean "everything in one output file" -- the
 	// loop is a no-op wrapper for the single-database case, which keeps

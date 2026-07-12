@@ -41,6 +41,12 @@ type Config struct {
 	Database  string
 	Databases []string // parsed from the comma-separated --database/-db value
 
+	// AllDatabases is true when --database=all was given. Databases is
+	// left empty at parse time (the server hasn't been contacted yet) --
+	// the caller resolves the actual list via Dumper.ListDatabases after
+	// connecting and fills in Databases before dumping.
+	AllDatabases bool
+
 	Username     string
 	Password     string
 	Hostname     string
@@ -74,7 +80,7 @@ func Parse(args []string) (*Config, error) {
 	cfg := &Config{}
 
 	var database, database2 string
-	fs.StringVar(&database, "database", "", "Name of the database to dump; comma-separated for multiple (e.g. -db=a,b,c)")
+	fs.StringVar(&database, "database", "", "Name of the database to dump; comma-separated for multiple (e.g. -db=a,b,c), or \"all\" to dump every database on the server")
 	fs.StringVar(&database2, "db", "", "Alias for --database")
 
 	var listDatabases, listDatabases2 bool
@@ -163,7 +169,18 @@ func Parse(args []string) (*Config, error) {
 	}
 
 	cfg.Database = firstNonEmpty(database2, database)
-	cfg.Databases = splitDatabases(cfg.Database)
+	parsedDatabases := splitDatabases(cfg.Database)
+	if len(parsedDatabases) == 1 && strings.EqualFold(parsedDatabases[0], "all") {
+		cfg.AllDatabases = true
+		cfg.Database = ""
+	} else {
+		for _, name := range parsedDatabases {
+			if strings.EqualFold(name, "all") {
+				return nil, fmt.Errorf("--database=all must not be combined with other database names")
+			}
+		}
+		cfg.Databases = parsedDatabases
+	}
 	cfg.Username = firstNonEmpty(username2, username)
 	cfg.Password = firstNonEmpty(password2, password)
 	cfg.Hostname = firstNonEmpty(hostname2, hostname)
@@ -254,7 +271,7 @@ func (c *Config) applyDefaultsAndValidate() error {
 		return fmt.Errorf("--username (or -un) is required")
 	}
 
-	if !c.ListDatabases && len(c.Databases) == 0 {
+	if !c.ListDatabases && !c.AllDatabases && len(c.Databases) == 0 {
 		return fmt.Errorf("--database (or -db) is required")
 	}
 
@@ -361,7 +378,8 @@ Both -flag and --flag work for any flag -- this is just the documented style.
 
 Connection:
   --database, -db          Name of the database to dump; comma-separated for multiple
-                           (e.g. -db=a,b,c) (required unless --list-databases is set)
+                           (e.g. -db=a,b,c), or "all" to dump every database on the
+                           server (required unless --list-databases is set)
   --username, -un          Username to connect with (required)
   --password, -pw          Password to connect with
   --hostname, -hn          Host/IP of the database server (default "localhost")
@@ -419,6 +437,9 @@ Examples:
 
   # Multiple databases, one gzip-compressed file per database (default split behavior)
   dbdump -db=analytics,billing,logs -un=default -pw=secret -c=gzip
+
+  # Every database on the server, one file each
+  dbdump -db=all -un=default -pw=secret
 
   # Multiple databases combined into a single .sql file
   dbdump -db=analytics,billing -un=default -pw=secret -sdpd=false -o=combined.sql
