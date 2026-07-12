@@ -69,6 +69,18 @@ func (d *Dumper) Close() error {
 	return d.conn.Close()
 }
 
+// reconnect replaces d.conn with a fresh connection. Used by chunked data
+// extraction to recover from a broken connection before retrying a failed
+// chunk -- a network-level error (timeout, reset) likely leaves the
+// existing TCP connection unusable, so simply re-querying on it would
+// probably fail immediately again.
+func (d *Dumper) reconnect(ctx context.Context, cfg *config.Config) error {
+	if d.conn != nil {
+		_ = d.conn.Close()
+	}
+	return d.Connect(ctx, cfg)
+}
+
 // internalDatabases are ClickHouse-managed databases that are never
 // meaningful dump targets, so --list-databases omits them.
 var internalDatabases = map[string]bool{
@@ -178,7 +190,7 @@ func (d *Dumper) Dump(ctx context.Context, w io.Writer, cfg *config.Config) erro
 			if !shouldDumpData(e, cfg.DumpMVData, mvTargets) {
 				continue
 			}
-			if err := writeData(ctx, d.conn, w, e, cfg); err != nil {
+			if err := writeData(ctx, d, w, e, cfg); err != nil {
 				return fmt.Errorf("clickhouse: write data for %s: %w", e.Name, err)
 			}
 		}
@@ -200,7 +212,7 @@ func (d *Dumper) Dump(ctx context.Context, w io.Writer, cfg *config.Config) erro
 		if !shouldDumpData(e, cfg.DumpMVData, mvTargets) {
 			continue
 		}
-		if err := writeData(ctx, d.conn, w, e, cfg); err != nil {
+		if err := writeData(ctx, d, w, e, cfg); err != nil {
 			return fmt.Errorf("clickhouse: write data for %s: %w", e.Name, err)
 		}
 	}

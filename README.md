@@ -39,6 +39,8 @@ short aliases.
 | `--data-compact` | `-dc` | `true` = compact/machine-friendly single-line INSERTs, `false` = pretty/human-readable, one row per line (default `true`) |
 | `--dump-mv-data` | `-dmvd` | Dump an explicit data snapshot for materialized views (default `false` -- see below) |
 | `--split-dump-per-database` | `-sdpd` | With multiple `--database` values, one output file per database (default `true`); `false` combines them into one file |
+| `--fetch-batch-size` | `-fbs` | Rows fetched per query for tables with a usable sorting key (default 100000) -- see below |
+| `--fetch-retries` | `-fr` | Retry attempts per chunk on a transient network/connection error before giving up (default 5) |
 | `--compress` | `-c` | Compress the output as it's written: `none`, `gzip`, `zip` (default `none`) |
 | `--output` | `-o` | Output file path (default `<database>_<timestamp>.sql`, with `.gz`/`.zip` appended automatically when `--compress` is set, and `_<database>` inserted per file when splitting a multi-database dump) |
 
@@ -198,6 +200,36 @@ trigger running during the reload.
   from the dump entirely. When `--dump-mv-data=true`, its data is dumped
   through the view's own name instead (`INSERT INTO db.mv_name ...`, which
   ClickHouse routes to whatever internal storage is currently attached).
+
+## Large tables: `--fetch-batch-size`/`-fbs` and `--fetch-retries`/`-fr`
+
+A table with a usable sorting key (i.e. `system.tables.sorting_key` isn't
+empty or `tuple()` -- true for essentially every real MergeTree-family
+table) is never read with one unbounded `SELECT * FROM table`. Instead
+it's paginated by key range: `dbdump` fetches `--fetch-batch-size` rows
+at a time (default 100,000), ordered by the table's own sorting key, using
+`WHERE (key...) > (last...)` to pick up where the previous chunk left off
+(row-wise tuple comparison, so this works the same whether the key is one
+column or several). Each chunk is buffered in memory and only written to
+the output file once it completes in full.
+
+This matters once a table gets big enough that reading it takes real time.
+A single very long-running streaming query is exactly the kind of thing a
+busy server can stall on for minutes -- background merges, resource
+contention, anything -- and clickhouse-go's read timeout (5 minutes by
+default) then kills the connection. Without chunking, that failure costs
+the entire table's progress; you start over from row zero. With chunking,
+a transient failure only costs the current chunk: `dbdump` reconnects and
+retries it (up to `--fetch-retries` times, default 5, with exponential
+backoff) using the exact same key range, then continues from there.
+Because the previous chunk's cursor is only advanced after a chunk
+succeeds, and a failed chunk's buffered output is discarded rather than
+written, a retry can never produce duplicate or missing rows in the
+output file.
+
+Tables with no usable sorting key (Log-family engines, or an explicit
+`ORDER BY tuple()`) fall back to the original single-query read, since
+there's no key to paginate by.
 
 ## Compressed output: `--compress`
 

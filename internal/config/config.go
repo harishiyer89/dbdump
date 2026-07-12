@@ -53,6 +53,8 @@ type Config struct {
 	DataCompact      bool
 	DumpMVData       bool
 	AddDropStatement bool
+	FetchBatchSize   int
+	FetchRetries     int
 
 	ListDatabases        bool
 	SplitDumpPerDatabase bool
@@ -130,6 +132,14 @@ func Parse(args []string) (*Config, error) {
 	fs.BoolVar(&addDropStatement, "add-drop-statement", false, "Precede each CREATE with DROP ... IF EXISTS (default false: CREATE fails loudly on a conflict instead of silently replacing it)")
 	fs.BoolVar(&addDropStatement2, "ads", false, "Alias for --add-drop-statement")
 
+	var fetchBatchSize, fetchBatchSize2 int
+	fs.IntVar(&fetchBatchSize, "fetch-batch-size", 0, "Rows fetched per query for tables with a usable sorting key (default 100000); large tables are paginated by key range instead of read in one unbounded query")
+	fs.IntVar(&fetchBatchSize2, "fbs", 0, "Alias for --fetch-batch-size")
+
+	var fetchRetries, fetchRetries2 int
+	fs.IntVar(&fetchRetries, "fetch-retries", 0, "Retry attempts per chunk on a transient network/connection error before giving up (default 5)")
+	fs.IntVar(&fetchRetries2, "fr", 0, "Alias for --fetch-retries")
+
 	var compress, compress2 string
 	fs.StringVar(&compress, "compress", string(CompressionNone), "Compress the output as it's written: none, gzip, or zip")
 	fs.StringVar(&compress2, "c", "", "Alias for --compress")
@@ -164,12 +174,20 @@ func Parse(args []string) (*Config, error) {
 	// untouched long-form flag's default. Only apply a flag's value if
 	// the user actually passed it; the alias wins if both were passed.
 	cfg.SplitDumpPerDatabase = true
+	// fetch-retries defaults to 5, and 0 is a legitimate explicit choice
+	// ("fail immediately, don't retry") rather than "unset" -- the same
+	// problem, and the same fs.Visit fix, applies here.
+	cfg.FetchRetries = 5
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "split-dump-per-database":
 			cfg.SplitDumpPerDatabase = splitDumpPerDatabase
 		case "sdpd":
 			cfg.SplitDumpPerDatabase = splitDumpPerDatabase2
+		case "fetch-retries":
+			cfg.FetchRetries = fetchRetries
+		case "fr":
+			cfg.FetchRetries = fetchRetries2
 		}
 	})
 
@@ -194,6 +212,11 @@ func Parse(args []string) (*Config, error) {
 
 	cfg.DumpMVData = dumpMVData || dumpMVData2
 	cfg.AddDropStatement = addDropStatement || addDropStatement2
+
+	cfg.FetchBatchSize = firstNonZeroInt(fetchBatchSize2, fetchBatchSize)
+	if cfg.FetchBatchSize == 0 {
+		cfg.FetchBatchSize = 100_000
+	}
 
 	compressRaw := strings.ToLower(strings.TrimSpace(firstNonEmpty(compress2, compress)))
 	switch compressRaw {
@@ -235,6 +258,13 @@ func (c *Config) applyDefaultsAndValidate() error {
 
 	if c.SplitInsertSize < 1 {
 		return fmt.Errorf("--split-insert-size must be a positive integer, got %d", c.SplitInsertSize)
+	}
+
+	if c.FetchBatchSize < 1 {
+		return fmt.Errorf("--fetch-batch-size must be a positive integer, got %d", c.FetchBatchSize)
+	}
+	if c.FetchRetries < 0 {
+		return fmt.Errorf("--fetch-retries must not be negative, got %d", c.FetchRetries)
 	}
 
 	if c.Output == "" && !c.ListDatabases {
@@ -342,6 +372,11 @@ Dump behavior:
                            see README for why the default skips this)
   --split-dump-per-database, -sdpd  With multiple databases, write one output file per
                            database (default true); set to false for one combined file
+  --fetch-batch-size, -fbs  Rows fetched per query for tables with a usable sorting key
+                           (default 100000); large tables are paginated by key range
+                           instead of read in one unbounded query
+  --fetch-retries, -fr     Retry attempts per chunk on a transient network/connection
+                           error before giving up (default 5)
   --compress, -c           Compress the output as it's written: none, gzip, zip (default "none")
   --output, -o             Output file path (default "<database>_<timestamp>.sql", with
                            .gz/.zip appended automatically when --compress is set, and

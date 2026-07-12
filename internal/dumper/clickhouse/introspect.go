@@ -18,6 +18,7 @@ func introspect(ctx context.Context, conn driver.Conn, database string) ([]*enti
 			engine,
 			engine_full,
 			create_table_query,
+			sorting_key,
 			dependencies_database,
 			dependencies_table
 		FROM system.tables
@@ -45,7 +46,7 @@ func introspect(ctx context.Context, conn driver.Conn, database string) ([]*enti
 		e := &entity{Database: database}
 		var depDatabases, depTables []string
 
-		if err := rows.Scan(&e.Name, &e.Engine, &e.EngineFull, &e.CreateQuery, &depDatabases, &depTables); err != nil {
+		if err := rows.Scan(&e.Name, &e.Engine, &e.EngineFull, &e.CreateQuery, &e.SortingKey, &depDatabases, &depTables); err != nil {
 			return nil, fmt.Errorf("scan system.tables row: %w", err)
 		}
 

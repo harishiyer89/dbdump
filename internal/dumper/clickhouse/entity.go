@@ -11,6 +11,13 @@ type entity struct {
 	EngineFull  string
 	CreateQuery string
 
+	// SortingKey is the table's ORDER BY expression list, as reported by
+	// system.tables.sorting_key (e.g. "id" or "toDate(created_at), id").
+	// Empty for engines with no sorting key (Log-family, etc.) or an
+	// explicit ORDER BY tuple(). Used to paginate large tables' data by
+	// key range instead of streaming the whole result set in one query.
+	SortingKey string
+
 	// MVTarget is the explicit TO-target table name for a
 	// MaterializedView, or "" if it uses an implicit internal target.
 	MVTarget string
