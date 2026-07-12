@@ -124,8 +124,12 @@ type nativeFile struct {
 	Path     string
 }
 
-// findNativeFiles walks dataDir for <database>/<table>.native files, the
-// layout DumpNative writes.
+// nativeFileSuffixes are every extension DumpNative can produce, in the
+// order table-name stripping must try them (longest/most-specific first).
+var nativeFileSuffixes = []string{".native.gz", ".native.zip", ".native"}
+
+// findNativeFiles walks dataDir for <database>/<table>.native[.gz|.zip]
+// files, the layout DumpNative writes.
 func findNativeFiles(dataDir string) ([]nativeFile, error) {
 	entries, err := os.ReadDir(dataDir)
 	if err != nil {
@@ -143,17 +147,33 @@ func findNativeFiles(dataDir string) ([]nativeFile, error) {
 			return nil, err
 		}
 		for _, tblEntry := range tableEntries {
-			if tblEntry.IsDir() || !strings.HasSuffix(tblEntry.Name(), ".native") {
+			if tblEntry.IsDir() {
+				continue
+			}
+			table, ok := stripNativeSuffix(tblEntry.Name())
+			if !ok {
 				continue
 			}
 			files = append(files, nativeFile{
 				Database: dbEntry.Name(),
-				Table:    strings.TrimSuffix(tblEntry.Name(), ".native"),
+				Table:    table,
 				Path:     filepath.Join(dbDir, tblEntry.Name()),
 			})
 		}
 	}
 	return files, nil
+}
+
+// stripNativeSuffix returns name with its .native/.native.gz/.native.zip
+// extension removed (the table name), and whether name had one of those
+// extensions at all.
+func stripNativeSuffix(name string) (table string, ok bool) {
+	for _, suffix := range nativeFileSuffixes {
+		if strings.HasSuffix(name, suffix) {
+			return strings.TrimSuffix(name, suffix), true
+		}
+	}
+	return "", false
 }
 
 // readSQLStatements reads a schema.sql produced by dbdump and splits it

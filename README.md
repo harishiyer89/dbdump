@@ -258,14 +258,31 @@ paginates a large table by cursor (`WHERE key > last_seen_value`), which
 requires decoding each chunk's last row to build the next chunk's query --
 impossible here, since the whole point is *not* decoding the bytes.
 Instead, tables with a usable sorting key are split into a fixed set of
-non-overlapping ranges computed once up front, by sampling the key at
-evenly-spaced offsets (`ORDER BY key LIMIT 1 OFFSET n`) rather than
-scanning any actual data. Each range is fetched independently and
-appended to the file; multiple `Native`-format query results concatenate
-into one valid, replayable stream (verified live). Since ranges don't
-depend on each other, a failed range is trivially safe to retry --
-same static bounds, same query, no cursor state to corrupt. `--fetch-batch-size`
-and `--fetch-retries` apply the same way they do for the SQL path.
+non-overlapping ranges (capped at 256 regardless of table size) on the
+leading sorting-key column, computed once up front via a single
+`quantiles()` aggregate pass over that column -- one scan of the table,
+not one query per boundary. (An earlier version of this feature sampled
+each boundary individually via `ORDER BY key LIMIT 1 OFFSET n`, on the
+assumption that MergeTree's physical ordering made that cheap. It doesn't:
+the primary index accelerates *range* filtering, not *row-position*
+seeking, so `OFFSET` still streams and discards roughly `n` rows every
+time. On a real ~200M-row table with the default chunk size that meant
+~2,000 boundary queries at climbing offsets -- quadratic-ish, and it ran
+for 25 minutes without producing a single byte of output before this was
+fixed.) `quantiles()` doesn't support every column type -- notably not
+`String` -- so a key whose leading column is a type it rejects falls back
+to a single unchunked fetch for that table, logged when it happens.
+
+Each range is fetched independently and appended to the file; multiple
+`Native`-format query results concatenate into one valid, replayable
+stream (verified live before this design was adopted, since it's the
+crux of the whole approach). Since ranges don't depend on each other, a
+failed range is trivially safe to retry -- same static bounds, same
+query, no cursor state to corrupt. `--fetch-batch-size` and
+`--fetch-retries` apply the same way they do for the SQL path.
+Progress (boundary computation, then each range) is printed as it
+happens, specifically so a stuck or slow run is visible rather than a
+silent black box.
 
 **Restoring** a `--format=native` dump isn't a single-file SQL replay --
 `Native` files need `INSERT INTO table FORMAT Native`, not a generic SQL
@@ -357,11 +374,16 @@ per-chunk compression work happens as data streams in.
   original snapshot, depending on the relative load order of those tables
   during replay (see the `--dump-mv-data` section above). Use
   `--dump-mv-data=true` for databases with join-based materialized views.
-- `--format=native`'s range splitting is based on offset-sampled key
-  values, not exact quantiles, so ranges on heavily skewed data (a few
-  key values with disproportionately many rows) can end up noticeably
-  uneven in size. This doesn't affect correctness -- every row still
-  lands in exactly one range -- only how evenly the work is split.
+- `--format=native`'s range splitting uses `quantiles()`, an approximate
+  aggregate, so ranges on heavily skewed data (a few key values with
+  disproportionately many rows) can end up noticeably uneven in size.
+  This doesn't affect correctness -- every row still lands in exactly one
+  range -- only how evenly the work is split.
+- `--format=native` chunking splits on the table's leading sorting-key
+  column only. `quantiles()` doesn't support every type -- notably not
+  `String` -- so a table whose leading key column is such a type dumps
+  as a single unchunked fetch instead of being chunked, which reintroduces
+  the original large-table timeout risk for that specific table.
 
 ## Development
 

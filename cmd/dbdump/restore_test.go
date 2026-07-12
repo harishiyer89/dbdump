@@ -43,8 +43,8 @@ func TestFindNativeFiles(t *testing.T) {
 	mustMkdir(t, filepath.Join(dir, "shop"))
 	mustMkdir(t, filepath.Join(dir, "billing"))
 	mustWriteFile(t, filepath.Join(dir, "shop", "customers.native"), "x")
-	mustWriteFile(t, filepath.Join(dir, "shop", "orders.native"), "x")
-	mustWriteFile(t, filepath.Join(dir, "billing", "invoices.native"), "x")
+	mustWriteFile(t, filepath.Join(dir, "shop", "orders.native.gz"), "x")
+	mustWriteFile(t, filepath.Join(dir, "billing", "invoices.native.zip"), "x")
 	mustWriteFile(t, filepath.Join(dir, "shop", "notes.txt"), "not a native file")
 
 	files, err := findNativeFiles(dir)
@@ -71,6 +71,26 @@ func TestFindNativeFiles(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("got %#v, want %#v", got, want)
+	}
+}
+
+func TestStripNativeSuffix(t *testing.T) {
+	cases := []struct {
+		name      string
+		wantTable string
+		wantOK    bool
+	}{
+		{"events.native", "events", true},
+		{"events.native.gz", "events", true},
+		{"events.native.zip", "events", true},
+		{"notes.txt", "", false},
+		{"events.sql", "", false},
+	}
+	for _, tc := range cases {
+		table, ok := stripNativeSuffix(tc.name)
+		if table != tc.wantTable || ok != tc.wantOK {
+			t.Errorf("stripNativeSuffix(%q) = (%q, %v), want (%q, %v)", tc.name, table, ok, tc.wantTable, tc.wantOK)
+		}
 	}
 }
 
