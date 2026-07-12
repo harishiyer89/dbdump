@@ -3,14 +3,12 @@ package clickhouse
 import (
 	"archive/zip"
 	"bytes"
-	"compress/gzip"
 	"context"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
@@ -18,7 +16,6 @@ import (
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 
-	"github.com/littlebitlabs/dbdump/internal/compress"
 	"github.com/littlebitlabs/dbdump/internal/config"
 )
 
@@ -29,9 +26,11 @@ import (
 // it just means each range is bigger, not that chunking stops working.
 const maxNativeRanges = 256
 
-// DumpNative writes each dumpable entity's data as a ClickHouse
-// Native-format file into outputDir/<database>/<table>.native (with a
-// compression extension appended if cfg.Compression is set).
+// DumpNative writes each dumpable entity's data into a single zip archive
+// at zipPath, as one <database>/<table>.native entry per table
+// (cfg.Compression selects zip.Deflate vs zip.Store for those entries --
+// either way the result is one file, not a loose directory tree, so it's
+// one thing to scp/rsync/move around instead of many).
 //
 // Native format is the columnar block format ClickHouse's own wire
 // protocol already uses, so extracting it is close to a pure byte copy:
@@ -42,11 +41,11 @@ const maxNativeRanges = 256
 // here: into a fixed set of non-overlapping ranges on the table's leading
 // sorting-key column, computed once up front via a single quantiles()
 // aggregate pass (not dependent on any previous chunk's result), each
-// fetched as its own query and appended to the file. Since the ranges
+// fetched as its own query and appended to the entry. Since the ranges
 // don't depend on each other, a failed range is trivially safe to retry
 // (same bounds, same query) and could in principle be fetched concurrently
 // (not done yet).
-func (d *Dumper) DumpNative(ctx context.Context, outputDir string, cfg *config.Config) ([]string, error) {
+func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Config) ([]string, error) {
 	if d.conn == nil {
 		return nil, fmt.Errorf("clickhouse: not connected")
 	}
@@ -62,9 +61,17 @@ func (d *Dumper) DumpNative(ctx context.Context, outputDir string, cfg *config.C
 	ordered, _ := topoSort(entities)
 	mvTargets := mvTargetSet(ordered)
 
-	dbDir := filepath.Join(outputDir, cfg.Database)
-	if err := os.MkdirAll(dbDir, 0o755); err != nil {
-		return nil, fmt.Errorf("create output directory %q: %w", dbDir, err)
+	f, err := os.Create(zipPath)
+	if err != nil {
+		return nil, fmt.Errorf("create %q: %w", zipPath, err)
+	}
+	defer f.Close()
+
+	zw := zip.NewWriter(f)
+
+	method := zip.Store
+	if cfg.Compression == config.CompressionZip {
+		method = zip.Deflate
 	}
 
 	client := &http.Client{}
@@ -74,22 +81,28 @@ func (d *Dumper) DumpNative(ctx context.Context, outputDir string, cfg *config.C
 		if !shouldDumpData(e, cfg.DumpMVData, mvTargets) {
 			continue
 		}
-		basePath := filepath.Join(dbDir, e.Name+".native")
-		wc, actualPath, err := compress.Open(basePath, cfg.Compression)
+
+		entryName := e.Database + "/" + e.Name + ".native"
+		entryWriter, err := zw.CreateHeader(&zip.FileHeader{
+			Name:     entryName,
+			Method:   method,
+			Modified: time.Now(),
+		})
 		if err != nil {
-			return written, fmt.Errorf("create %q: %w", basePath, err)
+			_ = zw.Close()
+			return written, fmt.Errorf("create zip entry %q: %w", entryName, err)
 		}
-		err = dumpEntityNative(ctx, d, client, e, cfg, wc)
-		closeErr := wc.Close()
-		if err != nil {
+
+		if err := dumpEntityNative(ctx, d, client, e, cfg, entryWriter); err != nil {
+			_ = zw.Close()
 			return written, fmt.Errorf("%s.%s: %w", e.Database, e.Name, err)
 		}
-		if closeErr != nil {
-			return written, fmt.Errorf("%s.%s: finalize %q: %w", e.Database, e.Name, actualPath, closeErr)
-		}
-		written = append(written, actualPath)
+		written = append(written, entryName)
 	}
 
+	if err := zw.Close(); err != nil {
+		return written, fmt.Errorf("finalize %q: %w", zipPath, err)
+	}
 	return written, nil
 }
 
@@ -276,10 +289,11 @@ func fetchRangeNative(ctx context.Context, client *http.Client, cfg *config.Conf
 	return lastErr
 }
 
-// RestoreNative loads a Native-format file at path into database.table via
-// an HTTP INSERT, for `dbdump restore`. The file is streamed as the
-// request body rather than read into memory first.
-func (d *Dumper) RestoreNative(ctx context.Context, cfg *config.Config, database, table, path string) error {
+// RestoreNative loads a Native-format data stream into database.table via
+// an HTTP INSERT, for `dbdump restore`. open is called fresh for each
+// retry attempt (e.g. re-opening a zip archive entry), so no seekable
+// stream is required.
+func (d *Dumper) RestoreNative(ctx context.Context, cfg *config.Config, database, table string, open func() (io.ReadCloser, error)) error {
 	client := &http.Client{}
 	query := fmt.Sprintf("INSERT INTO %s.%s FORMAT Native", quoteIdent(database), quoteIdent(table))
 
@@ -290,13 +304,13 @@ func (d *Dumper) RestoreNative(ctx context.Context, cfg *config.Config, database
 
 	var lastErr error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		err := httpInsertNative(ctx, client, cfg, database, query, path)
+		err := httpInsertNative(ctx, client, cfg, database, query, open)
 		if err == nil {
 			return nil
 		}
 		lastErr = err
 		if attempt == maxAttempts || !isRetryableErr(err) {
-			return fmt.Errorf("load %s (attempt %d/%d): %w", path, attempt, maxAttempts, err)
+			return fmt.Errorf("load %s.%s (attempt %d/%d): %w", database, table, attempt, maxAttempts, err)
 		}
 
 		backoff := time.Duration(1<<uint(attempt-1)) * time.Second
@@ -308,8 +322,8 @@ func (d *Dumper) RestoreNative(ctx context.Context, cfg *config.Config, database
 	return lastErr
 }
 
-func httpInsertNative(ctx context.Context, client *http.Client, cfg *config.Config, database, query, path string) error {
-	r, err := openNativeSource(path)
+func httpInsertNative(ctx context.Context, client *http.Client, cfg *config.Config, database, query string, open func() (io.ReadCloser, error)) error {
+	r, err := open()
 	if err != nil {
 		return err
 	}
@@ -336,80 +350,6 @@ func httpInsertNative(ctx context.Context, client *http.Client, cfg *config.Conf
 	}
 	_, err = io.Copy(io.Discard, resp.Body)
 	return err
-}
-
-// openNativeSource opens path for RestoreNative, transparently decompressing
-// if it's a .gz or .zip file (as DumpNative produces when --compress is
-// set) so the bytes streamed to ClickHouse are always raw Native format --
-// ClickHouse's HTTP interface has no notion of "this INSERT body is a zip
-// archive," and relying on server-side Content-Encoding handling for gzip
-// would work but not generalize to zip, so both are decompressed the same
-// way here instead.
-func openNativeSource(path string) (io.ReadCloser, error) {
-	switch {
-	case strings.HasSuffix(path, ".gz"):
-		f, err := os.Open(path)
-		if err != nil {
-			return nil, err
-		}
-		gz, err := gzip.NewReader(f)
-		if err != nil {
-			f.Close()
-			return nil, fmt.Errorf("open gzip %q: %w", path, err)
-		}
-		return &gzipReadCloser{gz: gz, f: f}, nil
-
-	case strings.HasSuffix(path, ".zip"):
-		zr, err := zip.OpenReader(path)
-		if err != nil {
-			return nil, fmt.Errorf("open zip %q: %w", path, err)
-		}
-		if len(zr.File) != 1 {
-			zr.Close()
-			return nil, fmt.Errorf("zip %q: expected exactly one entry, found %d", path, len(zr.File))
-		}
-		entry, err := zr.File[0].Open()
-		if err != nil {
-			zr.Close()
-			return nil, fmt.Errorf("open zip entry in %q: %w", path, err)
-		}
-		return &zipReadCloser{entry: entry, zr: zr}, nil
-
-	default:
-		return os.Open(path)
-	}
-}
-
-type gzipReadCloser struct {
-	gz *gzip.Reader
-	f  *os.File
-}
-
-func (g *gzipReadCloser) Read(p []byte) (int, error) { return g.gz.Read(p) }
-
-func (g *gzipReadCloser) Close() error {
-	gzErr := g.gz.Close()
-	fErr := g.f.Close()
-	if gzErr != nil {
-		return gzErr
-	}
-	return fErr
-}
-
-type zipReadCloser struct {
-	entry io.ReadCloser
-	zr    *zip.ReadCloser
-}
-
-func (z *zipReadCloser) Read(p []byte) (int, error) { return z.entry.Read(p) }
-
-func (z *zipReadCloser) Close() error {
-	entryErr := z.entry.Close()
-	zrErr := z.zr.Close()
-	if entryErr != nil {
-		return entryErr
-	}
-	return zrErr
 }
 
 func httpFetchNative(ctx context.Context, client *http.Client, cfg *config.Config, database, query string, dst io.Writer) error {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/zip"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -38,24 +39,50 @@ CREATE TABLE shop.customers (id UInt32) ENGINE = MergeTree ORDER BY id;
 	}
 }
 
-func TestFindNativeFiles(t *testing.T) {
+func TestNativeEntriesFromZip(t *testing.T) {
 	dir := t.TempDir()
-	mustMkdir(t, filepath.Join(dir, "shop"))
-	mustMkdir(t, filepath.Join(dir, "billing"))
-	mustWriteFile(t, filepath.Join(dir, "shop", "customers.native"), "x")
-	mustWriteFile(t, filepath.Join(dir, "shop", "orders.native.gz"), "x")
-	mustWriteFile(t, filepath.Join(dir, "billing", "invoices.native.zip"), "x")
-	mustWriteFile(t, filepath.Join(dir, "shop", "notes.txt"), "not a native file")
+	zipPath := filepath.Join(dir, "dump.zip")
 
-	files, err := findNativeFiles(dir)
+	f, err := os.Create(zipPath)
 	if err != nil {
-		t.Fatalf("findNativeFiles: %v", err)
+		t.Fatal(err)
 	}
+	zw := zip.NewWriter(f)
+	for _, name := range []string{"shop/customers.native", "shop/orders.native", "billing/invoices.native"} {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte("x")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// a stray non-.native entry and a directory entry must both be ignored
+	if _, err := zw.Create("shop/notes.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := zw.Create("empty-dir/"); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zr.Close()
+
+	entries := nativeEntriesFromZip(zr)
 
 	type pair struct{ db, table string }
 	var got []pair
-	for _, f := range files {
-		got = append(got, pair{f.Database, f.Table})
+	for _, e := range entries {
+		got = append(got, pair{e.Database, e.Table})
 	}
 	sort.Slice(got, func(i, j int) bool {
 		if got[i].db != got[j].db {
@@ -71,39 +98,5 @@ func TestFindNativeFiles(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("got %#v, want %#v", got, want)
-	}
-}
-
-func TestStripNativeSuffix(t *testing.T) {
-	cases := []struct {
-		name      string
-		wantTable string
-		wantOK    bool
-	}{
-		{"events.native", "events", true},
-		{"events.native.gz", "events", true},
-		{"events.native.zip", "events", true},
-		{"notes.txt", "", false},
-		{"events.sql", "", false},
-	}
-	for _, tc := range cases {
-		table, ok := stripNativeSuffix(tc.name)
-		if table != tc.wantTable || ok != tc.wantOK {
-			t.Errorf("stripNativeSuffix(%q) = (%q, %v), want (%q, %v)", tc.name, table, ok, tc.wantTable, tc.wantOK)
-		}
-	}
-}
-
-func mustMkdir(t *testing.T, path string) {
-	t.Helper()
-	if err := os.MkdirAll(path, 0o755); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func mustWriteFile(t *testing.T, path, content string) {
-	t.Helper()
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-		t.Fatal(err)
 	}
 }

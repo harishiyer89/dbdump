@@ -1,11 +1,11 @@
 package main
 
 import (
+	"archive/zip"
 	"context"
 	"flag"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -23,7 +23,7 @@ type restoreArgs struct {
 	DatabaseType config.DatabaseType
 
 	SchemaPath string // optional path to a schema.sql produced by `dbdump -so`
-	DataDir    string // optional path to a directory of <database>/<table>.native files, as produced by `dbdump -do -fmt=native`
+	DataPath   string // optional path to the .zip archive produced by `dbdump -do -fmt=native`
 
 	FetchRetries int
 }
@@ -64,14 +64,14 @@ func runRestore(args []string) error {
 		}
 	}
 
-	if rargs.DataDir != "" {
-		if err := restoreData(ctx, d, connCfg, rargs.DataDir); err != nil {
+	if rargs.DataPath != "" {
+		if err := restoreData(ctx, d, connCfg, rargs.DataPath); err != nil {
 			return err
 		}
 	}
 
-	if rargs.SchemaPath == "" && rargs.DataDir == "" {
-		return fmt.Errorf("nothing to do: pass --schema and/or --data-dir")
+	if rargs.SchemaPath == "" && rargs.DataPath == "" {
+		return fmt.Errorf("nothing to do: pass --schema and/or --data")
 	}
 
 	return nil
@@ -94,23 +94,26 @@ func restoreSchema(ctx context.Context, d dumper.Dumper, schemaPath string) erro
 	return nil
 }
 
-func restoreData(ctx context.Context, d dumper.Dumper, cfg *config.Config, dataDir string) error {
-	files, err := findNativeFiles(dataDir)
+func restoreData(ctx context.Context, d dumper.Dumper, cfg *config.Config, zipPath string) error {
+	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
-		return fmt.Errorf("scan %s: %w", dataDir, err)
+		return fmt.Errorf("open %s: %w", zipPath, err)
 	}
-	if len(files) == 0 {
-		return fmt.Errorf("no .native files found under %s (expected <database>/<table>.native)", dataDir)
+	defer zr.Close()
+
+	entries := nativeEntriesFromZip(zr)
+	if len(entries) == 0 {
+		return fmt.Errorf("no <database>/<table>.native entries found in %s", zipPath)
 	}
 
-	fmt.Fprintf(os.Stderr, "loading %d native file(s) from %s...\n", len(files), dataDir)
+	fmt.Fprintf(os.Stderr, "loading %d table(s) from %s...\n", len(entries), zipPath)
 	start := time.Now()
-	for _, f := range files {
-		fmt.Fprintf(os.Stderr, "loading %s.%s <- %s...", f.Database, f.Table, f.Path)
+	for _, e := range entries {
+		fmt.Fprintf(os.Stderr, "loading %s.%s...", e.Database, e.Table)
 		fStart := time.Now()
-		if err := d.RestoreNative(ctx, cfg, f.Database, f.Table, f.Path); err != nil {
+		if err := d.RestoreNative(ctx, cfg, e.Database, e.Table, e.file.Open); err != nil {
 			fmt.Fprintln(os.Stderr)
-			return fmt.Errorf("load %s: %w", f.Path, err)
+			return fmt.Errorf("load %s.%s: %w", e.Database, e.Table, err)
 		}
 		fmt.Fprintf(os.Stderr, " done in %s\n", time.Since(fStart).Round(time.Millisecond))
 	}
@@ -118,62 +121,34 @@ func restoreData(ctx context.Context, d dumper.Dumper, cfg *config.Config, dataD
 	return nil
 }
 
-type nativeFile struct {
+type nativeEntry struct {
 	Database string
 	Table    string
-	Path     string
+	file     *zip.File
 }
 
-// nativeFileSuffixes are every extension DumpNative can produce, in the
-// order table-name stripping must try them (longest/most-specific first).
-var nativeFileSuffixes = []string{".native.gz", ".native.zip", ".native"}
-
-// findNativeFiles walks dataDir for <database>/<table>.native[.gz|.zip]
-// files, the layout DumpNative writes.
-func findNativeFiles(dataDir string) ([]nativeFile, error) {
-	entries, err := os.ReadDir(dataDir)
-	if err != nil {
-		return nil, err
-	}
-
-	var files []nativeFile
-	for _, dbEntry := range entries {
-		if !dbEntry.IsDir() {
+// nativeEntriesFromZip finds every <database>/<table>.native entry in a
+// zip archive produced by `dbdump -do -fmt=native` (DumpNative writes
+// each dumpable table as one such entry, DEFLATE-compressed or stored
+// raw depending on --compress; zip.File.Open transparently decompresses
+// either way).
+func nativeEntriesFromZip(zr *zip.ReadCloser) []nativeEntry {
+	var entries []nativeEntry
+	for _, f := range zr.File {
+		if f.FileInfo().IsDir() {
 			continue
 		}
-		dbDir := filepath.Join(dataDir, dbEntry.Name())
-		tableEntries, err := os.ReadDir(dbDir)
-		if err != nil {
-			return nil, err
+		database, rest, ok := strings.Cut(f.Name, "/")
+		if !ok {
+			continue
 		}
-		for _, tblEntry := range tableEntries {
-			if tblEntry.IsDir() {
-				continue
-			}
-			table, ok := stripNativeSuffix(tblEntry.Name())
-			if !ok {
-				continue
-			}
-			files = append(files, nativeFile{
-				Database: dbEntry.Name(),
-				Table:    table,
-				Path:     filepath.Join(dbDir, tblEntry.Name()),
-			})
+		table, ok := strings.CutSuffix(rest, ".native")
+		if !ok {
+			continue
 		}
+		entries = append(entries, nativeEntry{Database: database, Table: table, file: f})
 	}
-	return files, nil
-}
-
-// stripNativeSuffix returns name with its .native/.native.gz/.native.zip
-// extension removed (the table name), and whether name had one of those
-// extensions at all.
-func stripNativeSuffix(name string) (table string, ok bool) {
-	for _, suffix := range nativeFileSuffixes {
-		if strings.HasSuffix(name, suffix) {
-			return strings.TrimSuffix(name, suffix), true
-		}
-	}
-	return "", false
+	return entries
 }
 
 // readSQLStatements reads a schema.sql produced by dbdump and splits it
@@ -219,7 +194,7 @@ func parseRestoreArgs(args []string) (*restoreArgs, error) {
 	fs.IntVar(&port2, "pn", 0, "Alias for --port-number")
 
 	var httpPort, httpPort2 int
-	fs.IntVar(&httpPort, "http-port", 8123, "HTTP port (used to load --data-dir)")
+	fs.IntVar(&httpPort, "http-port", 8123, "HTTP port (used to load --data)")
 	fs.IntVar(&httpPort2, "hport", 0, "Alias for --http-port")
 
 	var username, username2 string
@@ -238,12 +213,12 @@ func parseRestoreArgs(args []string) (*restoreArgs, error) {
 	fs.StringVar(&schemaPath, "schema", "", "Path to a schema.sql produced by dbdump -so, applied first")
 	fs.StringVar(&schemaPath2, "s", "", "Alias for --schema")
 
-	var dataDir, dataDir2 string
-	fs.StringVar(&dataDir, "data-dir", "", "Path to a directory of <database>/<table>.native files produced by dbdump -do -fmt=native")
-	fs.StringVar(&dataDir2, "dd", "", "Alias for --data-dir")
+	var dataPath, dataPath2 string
+	fs.StringVar(&dataPath, "data", "", "Path to the .zip archive produced by dbdump -do -fmt=native")
+	fs.StringVar(&dataPath2, "d", "", "Alias for --data")
 
 	var fetchRetries, fetchRetries2 int
-	fs.IntVar(&fetchRetries, "fetch-retries", 5, "Retry attempts per file/statement on a transient network error")
+	fs.IntVar(&fetchRetries, "fetch-retries", 5, "Retry attempts per table/statement on a transient network error")
 	fs.IntVar(&fetchRetries2, "fr", 0, "Alias for --fetch-retries")
 
 	if len(args) == 0 {
@@ -260,7 +235,7 @@ func parseRestoreArgs(args []string) (*restoreArgs, error) {
 		Password:     firstNonEmptyString(password2, password),
 		DatabaseType: config.DatabaseType(strings.ToLower(firstNonEmptyString(dbType2, dbType))),
 		SchemaPath:   firstNonEmptyString(schemaPath2, schemaPath),
-		DataDir:      firstNonEmptyString(dataDir2, dataDir),
+		DataPath:     firstNonEmptyString(dataPath2, dataPath),
 	}
 	ra.Port = port
 	if port2 != 0 {
@@ -280,8 +255,11 @@ func parseRestoreArgs(args []string) (*restoreArgs, error) {
 	if ra.Username == "" {
 		return nil, fmt.Errorf("--username (or -un) is required")
 	}
-	if ra.SchemaPath == "" && ra.DataDir == "" {
-		return nil, fmt.Errorf("pass --schema and/or --data-dir")
+	if ra.SchemaPath == "" && ra.DataPath == "" {
+		return nil, fmt.Errorf("pass --schema and/or --data")
+	}
+	if ra.DataPath != "" && !strings.HasSuffix(ra.DataPath, ".zip") {
+		return nil, fmt.Errorf("--data must be a .zip archive produced by dbdump -do -fmt=native, got %q", ra.DataPath)
 	}
 
 	return ra, nil
@@ -297,35 +275,35 @@ func firstNonEmptyString(vals ...string) string {
 }
 
 func printRestoreUsage(fs *flag.FlagSet) {
-	fmt.Fprintf(os.Stderr, `dbdump restore - load a schema.sql and/or a directory of Native-format
-data files (from dbdump -do -fmt=native) back into a database
+	fmt.Fprintf(os.Stderr, `dbdump restore - load a schema.sql and/or a Native-format zip archive
+(from dbdump -do -fmt=native) back into a database
 
 Usage:
-  dbdump restore -un=<username> -pw=<password> [--schema=schema.sql] [--data-dir=dir]
+  dbdump restore -un=<username> -pw=<password> [--schema=schema.sql] [--data=dump.zip]
 
 Flags:
   --hostname, -hn          Host/IP of the database server (default "localhost")
   --port-number, -pn       Native protocol port, used to apply --schema (default 9000)
-  --http-port, -hport      HTTP port, used to load --data-dir (default 8123)
+  --http-port, -hport      HTTP port, used to load --data (default 8123)
   --database-type, -dt     clickhouse | postgres | mysql (default "clickhouse")
   --username, -un          Username to connect with (required)
   --password, -pw          Password to connect with
   --schema, -s             Path to a schema.sql produced by "dbdump -so", applied first
-  --data-dir, -dd          Path to a directory of <database>/<table>.native files
-                           produced by "dbdump -do -fmt=native"
-  --fetch-retries, -fr     Retry attempts per file/statement on a transient network
+  --data, -d               Path to the .zip archive produced by "dbdump -do -fmt=native"
+                           (one <database>/<table>.native entry per table)
+  --fetch-retries, -fr     Retry attempts per table/statement on a transient network
                            error (default 5)
 
-At least one of --schema/--data-dir is required; both may be given together.
+At least one of --schema/--data is required; both may be given together.
 
 Examples:
   # Full restore: structure, then data
-  dbdump restore -un=default -pw=secret --schema=schema.sql --data-dir=native_dump/
+  dbdump restore -un=default -pw=secret --schema=schema.sql --data=native_dump.zip
 
   # Schema only
   dbdump restore -un=default -pw=secret --schema=schema.sql
 
   # Data only, onto a database that already has the schema
-  dbdump restore -un=default -pw=secret --data-dir=native_dump/
+  dbdump restore -un=default -pw=secret --data=native_dump.zip
 `)
 }

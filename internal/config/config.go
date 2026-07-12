@@ -316,6 +316,9 @@ func (c *Config) applyDefaultsAndValidate() error {
 	if c.Format == FormatNative && !c.DataOnly {
 		return fmt.Errorf("--format=native requires --data-only (Native-format files carry data only, no schema; pair with a separate --schema-only SQL dump)")
 	}
+	if c.Format == FormatNative && c.Compression == CompressionGzip {
+		return fmt.Errorf("--format=native doesn't support --compress=gzip (its output is always one .zip archive holding every table; use --compress=zip to compress the entries inside it, or none to store them uncompressed)")
+	}
 
 	if c.Port == 0 {
 		c.Port = defaultPorts[c.DatabaseType]
@@ -336,9 +339,10 @@ func (c *Config) applyDefaultsAndValidate() error {
 		ts := time.Now().Format("20060102_150405")
 		switch {
 		case c.Format == FormatNative:
-			// A directory, not a file: one <table>.native per table,
-			// nested per database for a multi-database run.
-			c.Output = fmt.Sprintf("dbdump_native_%s", ts)
+			// One .zip archive per database, holding one <table>.native
+			// entry per table; see cmd/dbdump's per-database naming for
+			// the multi-database case.
+			c.Output = fmt.Sprintf("dbdump_native_%s.zip", ts)
 		case len(c.Databases) == 1:
 			c.Output = fmt.Sprintf("%s_%s.sql", c.Databases[0], ts)
 		case c.SplitDumpPerDatabase:

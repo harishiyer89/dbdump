@@ -74,13 +74,13 @@ dbdump -db=analytics,billing,logs -un=default -pw=secret
 # Multiple databases -> combined into a single file
 dbdump -db=analytics,billing -un=default -pw=secret -sdpd=false -o=combined.sql
 
-# Fastest possible dump (ClickHouse-only): structure as SQL, data as Native format
+# Fastest possible dump (ClickHouse-only): structure as SQL, data as one Native-format zip
 dbdump -db=analytics -un=default -pw=secret -so -o=schema.sql
-dbdump -db=analytics -un=default -pw=secret -do -fmt=native -o=native_dump/
+dbdump -db=analytics -un=default -pw=secret -do -fmt=native -o=native_dump.zip
 
 # ...and restoring that pair into another ClickHouse server
 dbdump restore -un=default -pw=secret -hn=10.0.0.6 \
-  --schema=schema.sql --data-dir=native_dump/
+  --schema=schema.sql --data=native_dump.zip
 ```
 
 Run `dbdump` with no arguments for the full flag reference and more examples.
@@ -234,8 +234,7 @@ already-loaded MV's trigger do that work.
 ## Fastest dumps: `--format=native` and `dbdump restore`
 
 `--format=native` (with `-do`) writes each table's data in ClickHouse's
-own `Native` wire format instead of `INSERT` statements -- one
-`<table>.native` file per table, under `<output>/<database>/`. This is
+own `Native` wire format instead of `INSERT` statements. This is
 dramatically faster and produces much smaller files (roughly 4x smaller
 and 3x+ faster in local testing on a 2M-row table, and the gap widens on
 bigger tables) than the SQL path, because there's almost no client-side
@@ -246,6 +245,15 @@ to anything but ClickHouse, and isn't human-readable. Use `--format=sql`
 (the default) when portability or readability matters more than raw
 speed; use `native` for ClickHouse-to-ClickHouse migrations where it
 doesn't.
+
+The output is always a single `.zip` archive per database -- one
+`<database>/<table>.native` entry per table -- never a loose directory of
+per-table files, so it's one thing to `scp`/`rsync`/move around regardless
+of how many tables a database has. `--compress=zip` DEFLATE-compresses
+the entries inside; `--compress=none` (the default) stores them raw, but
+it's still one `.zip` file either way. `--compress=gzip` isn't supported
+here (gzip has no notion of "many named entries in one stream" the way
+zip does) and is rejected with an error explaining the alternative.
 
 Because `Native`-format files carry no schema, `--format=native` requires
 `--data-only` and is meant to be paired with a separate `--schema-only`
@@ -290,16 +298,18 @@ client. `dbdump restore` handles both halves of the pair:
 
 ```sh
 dbdump restore -un=default -pw=secret -hn=<host> \
-  --schema=schema.sql --data-dir=native_dump/
+  --schema=schema.sql --data=native_dump.zip
 ```
 
-`--schema` and `--data-dir` can be passed independently (schema-only or
+`--schema` and `--data` can be passed independently (schema-only or
 data-only restore) or together. `--schema` is applied first, over the
-native TCP protocol; `--data-dir` is walked for `<database>/<table>.native`
-files (the exact layout `--format=native` writes) and each one loaded via
-an HTTP `INSERT ... FORMAT Native`, streamed from disk rather than read
-into memory first. Run `dbdump restore` with no arguments for its full
-flag reference.
+native TCP protocol; `--data` must be a `.zip` archive in the layout
+`--format=native` writes, and each `<database>/<table>.native` entry
+inside it is loaded via an HTTP `INSERT ... FORMAT Native` (`archive/zip`
+transparently decompresses an entry regardless of whether it was DEFLATE-
+compressed or stored raw, so this works the same way for either
+`--compress` setting the dump used). Run `dbdump restore` with no
+arguments for its full flag reference.
 
 ## Data dump semantics (ClickHouse)
 

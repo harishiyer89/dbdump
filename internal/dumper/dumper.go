@@ -25,21 +25,24 @@ type Dumper interface {
 	ListDatabases(ctx context.Context) ([]string, error)
 
 	// DumpNative writes each dumpable entity's data (see cfg.DumpMVData)
-	// for cfg.Database as one native-format file per table into
-	// outputDir/<database>/<table>, for --format=native. It carries no
-	// schema -- callers pair it with a --schema-only SQL dump. Returns the
-	// paths written.
-	DumpNative(ctx context.Context, outputDir string, cfg *config.Config) ([]string, error)
+	// for cfg.Database into a single zip archive at zipPath, as one
+	// <database>/<table>.native entry per table (cfg.Compression controls
+	// whether entries are DEFLATE-compressed or stored raw), for
+	// --format=native. It carries no schema -- callers pair it with a
+	// --schema-only SQL dump. Returns the entry names written.
+	DumpNative(ctx context.Context, zipPath string, cfg *config.Config) ([]string, error)
 
 	// Exec runs a single DDL/DML statement. Used by `dbdump restore` to
 	// replay a schema.sql's CREATE statements.
 	Exec(ctx context.Context, statement string) error
 
-	// RestoreNative loads a Native-format data file (as produced by
-	// DumpNative) at path into database.table, for `dbdump restore`. It
-	// takes a path rather than an io.Reader so a retry can simply reopen
-	// the file instead of needing a seekable/re-readable stream.
-	RestoreNative(ctx context.Context, cfg *config.Config, database, table, path string) error
+	// RestoreNative loads a Native-format data stream (as produced by
+	// DumpNative) into database.table, for `dbdump restore`. open is
+	// called fresh for each retry attempt rather than passing a single
+	// io.Reader, so the caller doesn't need to provide a seekable stream
+	// -- a plain file path or a zip archive entry can each be reopened
+	// independently from scratch.
+	RestoreNative(ctx context.Context, cfg *config.Config, database, table string, open func() (io.ReadCloser, error)) error
 
 	// Close releases any resources held by the connection.
 	Close() error

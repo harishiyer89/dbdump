@@ -88,28 +88,37 @@ func run(args []string) error {
 	return dumpSplit(ctx, d, cfg)
 }
 
-// dumpNative writes each database in cfg.Databases as Native-format files
-// (one per table) into cfg.Output/<database>/, via Dumper.DumpNative.
+// dumpNative writes each database in cfg.Databases as a single Native-format
+// zip archive (one <table>.native entry per table) via Dumper.DumpNative --
+// one file per database, so it's always one thing to move around rather
+// than a loose directory tree of per-table files.
 func dumpNative(ctx context.Context, d dumper.Dumper, cfg *config.Config) error {
 	overallStart := time.Now()
-	totalFiles := 0
+	totalEntries := 0
+
+	base := ensureExt(cfg.Output, ".zip")
 
 	for _, dbName := range cfg.Databases {
 		cfg.Database = dbName
-		fmt.Fprintf(os.Stderr, "dumping database %q (native) -> %s/%s/...", dbName, cfg.Output, dbName)
+		zipPath := base
+		if len(cfg.Databases) > 1 {
+			zipPath = perDatabasePath(base, dbName)
+		}
+
+		fmt.Fprintf(os.Stderr, "dumping database %q (native) -> %s...", dbName, zipPath)
 		dbStart := time.Now()
 
-		files, err := d.DumpNative(ctx, cfg.Output, cfg)
+		entries, err := d.DumpNative(ctx, zipPath, cfg)
 		if err != nil {
 			fmt.Fprintln(os.Stderr)
 			return fmt.Errorf("database %q: %w", dbName, err)
 		}
 
-		totalFiles += len(files)
-		fmt.Fprintf(os.Stderr, " %d file(s) in %s\n", len(files), time.Since(dbStart).Round(time.Millisecond))
+		totalEntries += len(entries)
+		fmt.Fprintf(os.Stderr, " %d table(s) in %s\n", len(entries), time.Since(dbStart).Round(time.Millisecond))
 	}
 
-	fmt.Fprintf(os.Stderr, "done in %s -> %s (%d file(s) total)\n", time.Since(overallStart).Round(time.Millisecond), cfg.Output, totalFiles)
+	fmt.Fprintf(os.Stderr, "done in %s (%d table(s) total)\n", time.Since(overallStart).Round(time.Millisecond), totalEntries)
 	return nil
 }
 
