@@ -234,17 +234,24 @@ already-loaded MV's trigger do that work.
 ## Fastest dumps: `--format=native` and `dbdump restore`
 
 `--format=native` (with `-do`) writes each table's data in ClickHouse's
-own `Native` wire format instead of `INSERT` statements. This is
-dramatically faster and produces much smaller files (roughly 4x smaller
-and 3x+ faster in local testing on a 2M-row table, and the gap widens on
-bigger tables) than the SQL path, because there's almost no client-side
-work to do: `Native` is close to a raw byte copy of what already flows
-over the wire, with no per-row scanning, reflection, or text formatting.
-That speed has real costs, though: the output isn't SQL, isn't portable
-to anything but ClickHouse, and isn't human-readable. Use `--format=sql`
-(the default) when portability or readability matters more than raw
-speed; use `native` for ClickHouse-to-ClickHouse migrations where it
-doesn't.
+own `Native` wire format instead of `INSERT` statements. Measured
+speedups: **~3x faster / ~4x smaller** in local testing on a 2M-row
+table, and **~10x faster on a real production dump** (a database that
+took the SQL path 26 minutes finished in 2m41s over `--format=native`;
+`done in 2m41.573s (10 table(s) total)`). The gap widens with table size,
+because the SQL path's per-row cost is roughly constant per row while the
+`Native` path's per-row cost is close to zero -- see the design section
+below for why. That speed has real costs, though: the output isn't SQL,
+isn't portable to anything but ClickHouse, and isn't human-readable. Use
+`--format=sql` (the default) when portability or readability matters more
+than raw speed; use `native` for ClickHouse-to-ClickHouse migrations
+where it doesn't.
+
+**Restore/import performance has not yet been measured against a
+production-scale dump** -- the numbers above are dump-side only. Import
+speed will depend on how fast ClickHouse's own `INSERT ... FORMAT Native`
+parsing is server-side, which is a different bottleneck than the dump
+side's client-side work.
 
 The output is always a single `.zip` archive per database -- one
 `<database>/<table>.native` entry per table -- never a loose directory of
@@ -261,40 +268,75 @@ SQL dump, exactly like the `--schema-only`/`--data-only` pairing above --
 the same live-trigger repopulation story for materialized views applies
 here too.
 
-**Chunking works differently here than in the SQL path.** The SQL path
-paginates a large table by cursor (`WHERE key > last_seen_value`), which
-requires decoding each chunk's last row to build the next chunk's query --
-impossible here, since the whole point is *not* decoding the bytes.
-Instead, tables with a usable sorting key are split into a fixed set of
-non-overlapping ranges (capped at 256 regardless of table size) on the
-leading sorting-key column, computed once up front via a single
-`quantiles()` aggregate pass over that column -- one scan of the table,
-not one query per boundary. (An earlier version of this feature sampled
-each boundary individually via `ORDER BY key LIMIT 1 OFFSET n`, on the
-assumption that MergeTree's physical ordering made that cheap. It doesn't:
-the primary index accelerates *range* filtering, not *row-position*
-seeking, so `OFFSET` still streams and discards roughly `n` rows every
-time. On a real ~200M-row table with the default chunk size that meant
-~2,000 boundary queries at climbing offsets -- quadratic-ish, and it ran
-for 25 minutes without producing a single byte of output before this was
-fixed.) `quantiles()` doesn't support every column type -- notably not
-`String` -- so a key whose leading column is a type it rejects falls back
-to a single unchunked fetch for that table, logged when it happens.
+### Design: how the dump side actually works
 
-Each range is fetched independently and appended to the file; multiple
-`Native`-format query results concatenate into one valid, replayable
-stream (verified live before this design was adopted, since it's the
-crux of the whole approach). Since ranges don't depend on each other, a
-failed range is trivially safe to retry -- same static bounds, same
-query, no cursor state to corrupt. `--fetch-batch-size` and
-`--fetch-retries` apply the same way they do for the SQL path.
-Progress (boundary computation, then each range) is printed as it
-happens, specifically so a stuck or slow run is visible rather than a
-silent black box.
+**No decoding, by design.** Every other data path in `dbdump` reads rows
+through the ClickHouse Go driver, which decodes each row into typed Go
+values via reflection and then formats each value back into SQL text.
+That per-row work is most of what the SQL path spends its time on.
+`--format=native` skips it entirely: `SELECT * FROM db.table FORMAT
+Native` asks the server to return its own internal columnar block
+format -- close to what's already sitting in memory server-side -- and
+`dbdump` just copies those bytes verbatim from the HTTP response body
+into the output file (`io.Copy`, no `Scan`, no reflection, no string
+building). That's the entire source of the speedup.
 
-**Restoring** a `--format=native` dump isn't a single-file SQL replay --
-`Native` files need `INSERT INTO table FORMAT Native`, not a generic SQL
-client. `dbdump restore` handles both halves of the pair:
+**Two connections, two jobs.** Metadata work (introspecting tables,
+resolving dependency order, running `count()` and the range-boundary
+query below) still goes over the same native TCP protocol connection
+used everywhere else in `dbdump`. Row *data* goes over a separate plain
+HTTP connection instead, because getting `FORMAT Native` as a raw,
+undecoded byte stream isn't something the native-protocol Go driver's
+API supports -- it's built entirely around row-by-row `Scan`.
+
+**Chunking without decoding.** The SQL path paginates a large table by
+cursor (`WHERE key > last_seen_value`), which requires decoding each
+chunk's last row to build the next chunk's query -- impossible here,
+since the whole point is *not* decoding the bytes. Instead:
+
+1. Pick the table's *leading* sorting-key column (composite keys just use
+   the first column -- quantile functions take one argument, and
+   splitting on it is still enough to partition every row into exactly
+   one range).
+2. `SELECT count()` to decide how many ranges to use
+   (`rowCount / --fetch-batch-size`, capped at 256 regardless of table
+   size).
+3. Compute every range boundary in **one query**:
+   `SELECT quantiles(0.02, 0.04, ..., 0.98)(key) FROM table` -- a single
+   aggregate pass over the table, not one query per boundary.
+4. Turn those boundary values into non-overlapping `WHERE` predicates
+   (`key <= b1`, `b1 < key <= b2`, ..., `key > bN`) and fetch each range
+   independently.
+
+*(An earlier version sampled each boundary individually via `ORDER BY key
+LIMIT 1 OFFSET n`, on the assumption that MergeTree's physical ordering
+made that cheap. It doesn't: the primary index accelerates* range
+*filtering, not* row-position *seeking, so `OFFSET` still streams and
+discards roughly `n` rows every time. On a real ~200M-row table with the
+default chunk size that meant ~2,000 boundary queries at climbing
+offsets -- quadratic-ish, and it ran for 25 minutes without producing a
+single byte of output before the `quantiles()` rewrite fixed it.)*
+`quantiles()` doesn't support every column type -- notably not `String` --
+so a key whose leading column is a type it rejects falls back to a single
+unchunked fetch for that table, logged when it happens.
+
+**Retry safety.** Each range's HTTP response is buffered in memory in
+full before a single byte is written to the real output (the zip entry).
+Combined with ranges being static (fixed `WHERE` bounds computed up
+front, not derived from a previous chunk's result), this makes a retry
+trivially safe: a failed attempt re-issues the exact same query, and
+since nothing was written to the permanent output yet, there's no way to
+end up with corrupt or duplicated bytes. `--fetch-batch-size` and
+`--fetch-retries` apply the same way they do for the SQL path. Progress
+(boundary computation, then each range) is printed as it happens,
+specifically so a stuck or slow run is visible rather than a silent
+black box.
+
+### Restoring
+
+A `--format=native` dump isn't a single-file SQL replay -- `Native` files
+need `INSERT INTO table FORMAT Native`, not a generic SQL client.
+`dbdump restore` handles both halves of the pair:
 
 ```sh
 dbdump restore -un=default -pw=secret -hn=<host> \
@@ -305,10 +347,14 @@ dbdump restore -un=default -pw=secret -hn=<host> \
 data-only restore) or together. `--schema` is applied first, over the
 native TCP protocol; `--data` must be a `.zip` archive in the layout
 `--format=native` writes, and each `<database>/<table>.native` entry
-inside it is loaded via an HTTP `INSERT ... FORMAT Native` (`archive/zip`
-transparently decompresses an entry regardless of whether it was DEFLATE-
-compressed or stored raw, so this works the same way for either
-`--compress` setting the dump used). Run `dbdump restore` with no
+inside it is loaded via an HTTP `INSERT ... FORMAT Native`. Loading is
+the mirror image of dumping: `RestoreNative` takes a
+`func() (io.ReadCloser, error)` rather than a fixed reader, specifically
+so a retry can reopen the zip entry from scratch (`zip.File.Open` is
+safely callable more than once) instead of needing a seekable stream, and
+`archive/zip` transparently decompresses an entry regardless of whether
+it was DEFLATE-compressed or stored raw, so this works the same way for
+either `--compress` setting the dump used. Run `dbdump restore` with no
 arguments for its full flag reference.
 
 ## Data dump semantics (ClickHouse)
