@@ -384,6 +384,59 @@ func introspectDependencies(ctx context.Context, conn *pgx.Conn, entities []*ent
 	return rows.Err()
 }
 
+// identitySeq is a GENERATED ... AS IDENTITY column's implicit sequence
+// and its current value at dump time.
+type identitySeq struct {
+	SeqName   string // schema-qualified, quoted -- e.g. `"shop"."products_id_seq"`
+	LastValue int64
+}
+
+// introspectIdentitySequences finds the implicit sequence backing every
+// identity column and its current value. Unlike a classic owned (SERIAL)
+// sequence, GENERATED ... AS IDENTITY creates its backing sequence purely
+// as a side effect of the column definition -- there's no separate CREATE
+// SEQUENCE to emit for it, but its counter still needs to be restored to
+// match the dumped data (COPY doesn't advance an identity sequence the
+// way a normal INSERT would), via a setval() deferred until after the
+// owning table exists, same pass as ownedByStatement.
+func introspectIdentitySequences(ctx context.Context, conn *pgx.Conn) ([]identitySeq, error) {
+	// Resolved by OID (via a regclass cast) rather than by parsing
+	// pg_get_serial_sequence()'s text output, so there's no need to
+	// hand-parse its schema-qualified, sometimes-quoted result.
+	rows, err := conn.Query(ctx, `
+		SELECT sn.nspname, sc.relname, ps.last_value
+		FROM pg_attribute a
+		JOIN pg_class c ON c.oid = a.attrelid
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		JOIN pg_class sc ON sc.oid = pg_get_serial_sequence(
+		       quote_ident(n.nspname) || '.' || quote_ident(c.relname), a.attname)::regclass
+		JOIN pg_namespace sn ON sn.oid = sc.relnamespace
+		JOIN pg_sequences ps ON ps.schemaname = sn.nspname AND ps.sequencename = sc.relname
+		WHERE a.attidentity != '' AND a.attnum > 0 AND NOT a.attisdropped
+		  AND c.relkind IN ('r', 'p')`)
+	if err != nil {
+		return nil, fmt.Errorf("query identity sequences: %w", err)
+	}
+	defer rows.Close()
+
+	var seqs []identitySeq
+	for rows.Next() {
+		var schema, name string
+		var lastValue *int64
+		if err := rows.Scan(&schema, &name, &lastValue); err != nil {
+			return nil, fmt.Errorf("scan identity sequence row: %w", err)
+		}
+		s := identitySeq{SeqName: quoteIdent(schema) + "." + quoteIdent(name)}
+		if lastValue != nil {
+			s.LastValue = *lastValue
+		} else {
+			s.LastValue = 1 // never called yet -- no rows inserted through identity generation
+		}
+		seqs = append(seqs, s)
+	}
+	return seqs, rows.Err()
+}
+
 // introspectForeignKeyDependencies adds a dependency edge from each table
 // to every table its foreign keys reference, so a child table's parent is
 // always created first.

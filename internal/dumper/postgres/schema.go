@@ -6,6 +6,36 @@ import (
 	"sort"
 )
 
+// writeSchemaCreates emits CREATE SCHEMA IF NOT EXISTS for every distinct
+// non-public schema referenced by entities. Postgres's namespace layer
+// (database.schema.table) has no ClickHouse equivalent -- CH is just
+// database.table -- so unlike every table/view/sequence CREATE here,
+// which are schema-qualified names assuming the schema already exists,
+// the schema itself has to be created explicitly first. "public" is
+// never emitted since every Postgres database already has it.
+func writeSchemaCreates(w io.Writer, entities []*entity) {
+	seen := map[string]bool{"public": true}
+	var schemas []string
+	for _, e := range entities {
+		if !seen[e.Schema] {
+			seen[e.Schema] = true
+			schemas = append(schemas, e.Schema)
+		}
+	}
+	if len(schemas) == 0 {
+		return
+	}
+	sort.Strings(schemas)
+
+	fmt.Fprintf(w, "-- ----------------------------\n")
+	fmt.Fprintf(w, "-- Schemas\n")
+	fmt.Fprintf(w, "-- ----------------------------\n")
+	for _, s := range schemas {
+		fmt.Fprintf(w, "CREATE SCHEMA IF NOT EXISTS %s;\n", quoteIdent(s))
+	}
+	fmt.Fprintln(w)
+}
+
 // writeDropPreamble drops every view and materialized view in entities up
 // front, before any table is touched -- same rationale as ClickHouse's
 // writeDropViewsPreamble: a view/matview left over from a previous load

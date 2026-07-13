@@ -254,6 +254,8 @@ func (d *Dumper) dumpSchema(ctx context.Context, w io.Writer, cfg *config.Config
 		return nil
 	}
 
+	writeSchemaCreates(w, entities)
+
 	ordered, cyclic := topoSort(entities)
 	if len(cyclic) > 0 {
 		fmt.Fprintf(w, "-- warning: dependency cycle detected among: %v (order falls back to alphabetical for these)\n\n", cyclic)
@@ -291,6 +293,28 @@ func (d *Dumper) dumpSchema(ctx context.Context, w io.Writer, cfg *config.Config
 		fmt.Fprintf(w, "-- ----------------------------\n")
 		for _, e := range seqEntities {
 			fmt.Fprintf(w, "%s;\n", ownedByStatement(e))
+		}
+		fmt.Fprintln(w)
+	}
+
+	// GENERATED ... AS IDENTITY columns get their backing sequence created
+	// implicitly by CREATE TABLE itself (unlike a classic owned/SERIAL
+	// sequence, there's no separate CREATE SEQUENCE to emit) -- but COPY
+	// doesn't advance that sequence's counter the way a normal INSERT
+	// would, so without this, a restored table's next real INSERT can
+	// collide with an id that's already present (verified live). Restore
+	// its dump-time value with the same deferred setval() approach as
+	// owned sequences above.
+	idSeqs, err := introspectIdentitySequences(ctx, conn)
+	if err != nil {
+		return fmt.Errorf("postgres: introspect identity sequences: %w", err)
+	}
+	if len(idSeqs) > 0 {
+		fmt.Fprintf(w, "-- ----------------------------\n")
+		fmt.Fprintf(w, "-- Restore identity column sequence counters (COPY doesn't advance them)\n")
+		fmt.Fprintf(w, "-- ----------------------------\n")
+		for _, s := range idSeqs {
+			fmt.Fprintf(w, "SELECT setval(%s, %d, true);\n", quoteLiteral(s.SeqName), s.LastValue)
 		}
 		fmt.Fprintln(w)
 	}
