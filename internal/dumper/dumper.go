@@ -44,6 +44,14 @@ type Dumper interface {
 	// independently from scratch.
 	RestoreNative(ctx context.Context, cfg *config.Config, database, table string, open func() (io.ReadCloser, error)) error
 
+	// Finalize runs once, after schema and data have both been loaded, at
+	// the end of `dbdump restore`. Most backends have nothing to do here.
+	// Postgres uses it to REFRESH any materialized views that were
+	// created WITH NO DATA, since those can't be populated via
+	// RestoreNative (COPY is rejected against a materialized view) and
+	// need to be recomputed against the now-loaded base tables instead.
+	Finalize(ctx context.Context, cfg *config.Config) error
+
 	// Close releases any resources held by the connection.
 	Close() error
 }

@@ -74,6 +74,19 @@ func runRestore(args []string) error {
 		return fmt.Errorf("nothing to do: pass --schema and/or --data")
 	}
 
+	// Finalize only after data was actually loaded in this invocation --
+	// a schema-only restore has nothing yet for it to act on (e.g.
+	// Postgres's Finalize refreshes materialized views against
+	// just-restored base tables; running it before any data exists would
+	// "successfully" refresh them empty and leave them looking done,
+	// permanently skipping the real refresh once data does load in a
+	// later --data-only invocation).
+	if rargs.DataPath != "" {
+		if err := d.Finalize(ctx, connCfg); err != nil {
+			return fmt.Errorf("finalize: %w", err)
+		}
+	}
+
 	return nil
 }
 

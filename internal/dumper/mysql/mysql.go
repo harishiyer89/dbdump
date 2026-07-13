@@ -43,4 +43,8 @@ func (d *Dumper) RestoreNative(ctx context.Context, cfg *config.Config, database
 	return fmt.Errorf("database type %q is not implemented yet", config.MySQL)
 }
 
+func (d *Dumper) Finalize(ctx context.Context, cfg *config.Config) error {
+	return nil
+}
+
 func (d *Dumper) Close() error { return nil }

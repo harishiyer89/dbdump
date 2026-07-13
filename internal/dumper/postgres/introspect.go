@@ -1,0 +1,421 @@
+package postgres
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// systemSchemas are never meaningful dump targets.
+var systemSchemas = map[string]bool{
+	"pg_catalog":         true,
+	"information_schema": true,
+	"pg_toast":           true,
+}
+
+func isTempSchema(name string) bool {
+	return len(name) >= 8 && name[:8] == "pg_temp_"
+}
+
+// introspect builds the full entity list for a database: tables, views,
+// materialized views, and column-owned sequences, across every
+// non-system schema, plus their dependency edges.
+func introspect(ctx context.Context, conn *pgx.Conn) ([]*entity, error) {
+	entities, oidByKey, err := introspectRelations(ctx, conn)
+	if err != nil {
+		return nil, err
+	}
+	if len(entities) == 0 {
+		return nil, nil
+	}
+
+	if err := introspectColumns(ctx, conn, entities); err != nil {
+		return nil, err
+	}
+	if err := introspectConstraintsAndIndexes(ctx, conn, entities); err != nil {
+		return nil, err
+	}
+	if err := introspectPrimaryKeys(ctx, conn, entities); err != nil {
+		return nil, err
+	}
+	if err := introspectViewDefs(ctx, conn, entities); err != nil {
+		return nil, err
+	}
+
+	seqEntities, err := introspectOwnedSequences(ctx, conn, entities)
+	if err != nil {
+		return nil, err
+	}
+	entities = append(entities, seqEntities...)
+
+	if err := introspectDependencies(ctx, conn, entities, oidByKey); err != nil {
+		return nil, err
+	}
+	if err := introspectForeignKeyDependencies(ctx, conn, entities); err != nil {
+		return nil, err
+	}
+
+	return entities, nil
+}
+
+// introspectRelations lists every table/partitioned-table/view/matview in
+// a non-system schema, along with each one's OID (needed by the later
+// per-entity introspection passes; not kept on entity itself since it's
+// only meaningful within this one connection/transaction).
+func introspectRelations(ctx context.Context, conn *pgx.Conn) ([]*entity, map[string]uint32, error) {
+	rows, err := conn.Query(ctx, `
+		SELECT n.nspname, c.relname, c.relkind, c.oid
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE c.relkind IN ('r', 'p', 'v', 'm')
+		ORDER BY n.nspname, c.relname`)
+	if err != nil {
+		return nil, nil, fmt.Errorf("query pg_class: %w", err)
+	}
+	defer rows.Close()
+
+	var entities []*entity
+	oidByKey := map[string]uint32{}
+	for rows.Next() {
+		var schema, name, relkind string
+		var oid uint32
+		if err := rows.Scan(&schema, &name, &relkind, &oid); err != nil {
+			return nil, nil, fmt.Errorf("scan pg_class row: %w", err)
+		}
+		if systemSchemas[schema] || isTempSchema(schema) {
+			continue
+		}
+
+		var kind entityKind
+		switch relkind {
+		case "r", "p":
+			kind = kindTable
+		case "v":
+			kind = kindView
+		case "m":
+			kind = kindMatview
+		}
+
+		e := &entity{Schema: schema, Name: name, Kind: kind}
+		entities = append(entities, e)
+		oidByKey[e.key()] = oid
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, fmt.Errorf("iterate pg_class: %w", err)
+	}
+	return entities, oidByKey, nil
+}
+
+// introspectColumns fills in Columns for every table entity.
+func introspectColumns(ctx context.Context, conn *pgx.Conn, entities []*entity) error {
+	byKey := make(map[string]*entity, len(entities))
+	for _, e := range entities {
+		if e.Kind == kindTable {
+			byKey[e.key()] = e
+		}
+	}
+	if len(byKey) == 0 {
+		return nil
+	}
+
+	rows, err := conn.Query(ctx, `
+		SELECT n.nspname, c.relname, a.attname,
+		       format_type(a.atttypid, a.atttypmod),
+		       a.attnotnull,
+		       COALESCE(pg_get_expr(ad.adbin, ad.adrelid), ''),
+		       a.attidentity
+		FROM pg_attribute a
+		JOIN pg_class c ON c.oid = a.attrelid
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
+		WHERE c.relkind IN ('r', 'p')
+		  AND a.attnum > 0 AND NOT a.attisdropped
+		ORDER BY n.nspname, c.relname, a.attnum`)
+	if err != nil {
+		return fmt.Errorf("query pg_attribute: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var schema, name string
+		var col column
+		var identity string
+		if err := rows.Scan(&schema, &name, &col.Name, &col.Type, &col.NotNull, &col.Default, &identity); err != nil {
+			return fmt.Errorf("scan pg_attribute row: %w", err)
+		}
+		e, ok := byKey[schema+"."+name]
+		if !ok {
+			continue
+		}
+		switch identity {
+		case "a":
+			col.Identity = "ALWAYS"
+		case "d":
+			col.Identity = "BY DEFAULT"
+		}
+		e.Columns = append(e.Columns, col)
+	}
+	return rows.Err()
+}
+
+// introspectConstraintsAndIndexes fills in ConstraintDefs (PK/UNIQUE/CHECK
+// -- FOREIGN KEY is handled separately since it also drives dependency
+// edges) and IndexDefs for every table entity.
+func introspectConstraintsAndIndexes(ctx context.Context, conn *pgx.Conn, entities []*entity) error {
+	byKey := make(map[string]*entity, len(entities))
+	for _, e := range entities {
+		if e.Kind == kindTable {
+			byKey[e.key()] = e
+		}
+	}
+	if len(byKey) == 0 {
+		return nil
+	}
+
+	conRows, err := conn.Query(ctx, `
+		SELECT n.nspname, c.relname, con.conname, pg_get_constraintdef(con.oid)
+		FROM pg_constraint con
+		JOIN pg_class c ON c.oid = con.conrelid
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE con.contype IN ('p', 'u', 'c', 'f')
+		ORDER BY n.nspname, c.relname, con.contype`)
+	if err != nil {
+		return fmt.Errorf("query pg_constraint: %w", err)
+	}
+	defer conRows.Close()
+
+	for conRows.Next() {
+		var schema, name, conname, def string
+		if err := conRows.Scan(&schema, &name, &conname, &def); err != nil {
+			return fmt.Errorf("scan pg_constraint row: %w", err)
+		}
+		e, ok := byKey[schema+"."+name]
+		if !ok {
+			continue
+		}
+		e.Constraints = append(e.Constraints, namedDef{Name: conname, Def: def})
+	}
+	if err := conRows.Err(); err != nil {
+		return fmt.Errorf("iterate pg_constraint: %w", err)
+	}
+
+	// Indexes not already backing a constraint above (pg_get_indexdef
+	// gives a full CREATE INDEX statement, ready to emit standalone).
+	// Matched by OID (via pg_index/pg_constraint.conindid), not by name,
+	// since names alone aren't reliably joinable across schemas.
+	idxRows, err := conn.Query(ctx, `
+		SELECT n.nspname, c.relname, pg_get_indexdef(i.oid)
+		FROM pg_index ix
+		JOIN pg_class c ON c.oid = ix.indrelid
+		JOIN pg_class i ON i.oid = ix.indexrelid
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE c.relkind IN ('r', 'p')
+		  AND NOT EXISTS (SELECT 1 FROM pg_constraint con WHERE con.conindid = i.oid)
+		ORDER BY n.nspname, c.relname, i.relname`)
+	if err != nil {
+		return fmt.Errorf("query pg_index: %w", err)
+	}
+	defer idxRows.Close()
+
+	for idxRows.Next() {
+		var schema, name, def string
+		if err := idxRows.Scan(&schema, &name, &def); err != nil {
+			return fmt.Errorf("scan pg_index row: %w", err)
+		}
+		e, ok := byKey[schema+"."+name]
+		if !ok {
+			continue
+		}
+		e.IndexDefs = append(e.IndexDefs, def)
+	}
+	return idxRows.Err()
+}
+
+// introspectPrimaryKeys fills in PrimaryKey (falling back to the first
+// usable unique index's columns) for every table entity -- this is the
+// chunking key --format=native uses.
+func introspectPrimaryKeys(ctx context.Context, conn *pgx.Conn, entities []*entity) error {
+	byKey := make(map[string]*entity, len(entities))
+	for _, e := range entities {
+		if e.Kind == kindTable {
+			byKey[e.key()] = e
+		}
+	}
+	if len(byKey) == 0 {
+		return nil
+	}
+
+	rows, err := conn.Query(ctx, `
+		SELECT n.nspname, c.relname, con.contype, array_agg(a.attname ORDER BY k.ord)
+		FROM pg_constraint con
+		JOIN pg_class c ON c.oid = con.conrelid
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS k(attnum, ord) ON true
+		JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum
+		WHERE con.contype IN ('p', 'u')
+		GROUP BY n.nspname, c.relname, con.contype, con.oid
+		ORDER BY n.nspname, c.relname, con.contype`) // 'p' sorts before 'u', so a PK wins if both exist
+	if err != nil {
+		return fmt.Errorf("query pg_constraint (keys): %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var schema, name, contype string
+		var cols []string
+		if err := rows.Scan(&schema, &name, &contype, &cols); err != nil {
+			return fmt.Errorf("scan key row: %w", err)
+		}
+		e, ok := byKey[schema+"."+name]
+		if !ok || len(e.PrimaryKey) > 0 {
+			continue // already have a PK (or an earlier, preferred unique key)
+		}
+		e.PrimaryKey = cols
+	}
+	return rows.Err()
+}
+
+// introspectViewDefs fills in ViewDef for every view/matview entity.
+func introspectViewDefs(ctx context.Context, conn *pgx.Conn, entities []*entity) error {
+	for _, e := range entities {
+		if e.Kind != kindView && e.Kind != kindMatview {
+			continue
+		}
+		var def string
+		err := conn.QueryRow(ctx, `SELECT pg_get_viewdef(($1 || '.' || $2)::regclass, true)`, quoteIdent(e.Schema), quoteIdent(e.Name)).Scan(&def)
+		if err != nil {
+			return fmt.Errorf("pg_get_viewdef(%s.%s): %w", e.Schema, e.Name, err)
+		}
+		e.ViewDef = def
+	}
+	return nil
+}
+
+// introspectOwnedSequences finds sequences owned by a plain (non-identity)
+// column default -- classic SERIAL -- and returns them as their own
+// entities. Identity-column sequences (attidentity != ”) are implicit in
+// the column's GENERATED ... AS IDENTITY clause and don't need one.
+func introspectOwnedSequences(ctx context.Context, conn *pgx.Conn, entities []*entity) ([]*entity, error) {
+	rows, err := conn.Query(ctx, `
+		SELECT sn.nspname, s.relname, tn.nspname, t.relname, a.attname,
+		       ps.data_type, ps.start_value, ps.min_value, ps.max_value,
+		       ps.increment_by, ps.cycle, ps.last_value
+		FROM pg_class s
+		JOIN pg_namespace sn ON sn.oid = s.relnamespace
+		JOIN pg_depend d ON d.objid = s.oid AND d.deptype = 'a'
+		JOIN pg_class t ON t.oid = d.refobjid
+		JOIN pg_namespace tn ON tn.oid = t.relnamespace
+		JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = d.refobjsubid
+		JOIN pg_sequences ps ON ps.schemaname = sn.nspname AND ps.sequencename = s.relname
+		WHERE s.relkind = 'S' AND a.attidentity = ''`)
+	if err != nil {
+		return nil, fmt.Errorf("query owned sequences: %w", err)
+	}
+	defer rows.Close()
+
+	byKey := make(map[string]*entity, len(entities))
+	for _, e := range entities {
+		byKey[e.key()] = e
+	}
+
+	var seqs []*entity
+	for rows.Next() {
+		se := &entity{Kind: kindSequence}
+		var lastValue *int64
+		if err := rows.Scan(&se.Schema, &se.Name, &se.SeqOwnerSchema, &se.SeqOwnerTable, &se.SeqOwnerColumn,
+			&se.SeqDataType, &se.SeqStart, &se.SeqMin, &se.SeqMax, &se.SeqIncrement, &se.SeqCycle, &lastValue); err != nil {
+			return nil, fmt.Errorf("scan owned sequence row: %w", err)
+		}
+		if lastValue != nil {
+			se.SeqLastValue = *lastValue
+		} else {
+			se.SeqLastValue = se.SeqStart
+		}
+		seqs = append(seqs, se)
+		if owner, ok := byKey[se.SeqOwnerSchema+"."+se.SeqOwnerTable]; ok {
+			owner.addDependency(se.key())
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate owned sequences: %w", err)
+	}
+	return seqs, nil
+}
+
+// introspectDependencies fills in dependsOn edges for views/matviews (the
+// tables/views they select from) via pg_depend/pg_rewrite.
+func introspectDependencies(ctx context.Context, conn *pgx.Conn, entities []*entity, oidByKey map[string]uint32) error {
+	byKey := make(map[string]*entity, len(entities))
+	for _, e := range entities {
+		byKey[e.key()] = e
+	}
+	byOID := make(map[uint32]*entity, len(oidByKey))
+	for key, oid := range oidByKey {
+		if e, ok := byKey[key]; ok {
+			byOID[oid] = e
+		}
+	}
+
+	rows, err := conn.Query(ctx, `
+		SELECT DISTINCT r.ev_class, d.refobjid
+		FROM pg_depend d
+		JOIN pg_rewrite r ON r.oid = d.objid
+		WHERE d.deptype = 'n'
+		  AND d.classid = 'pg_rewrite'::regclass
+		  AND r.ev_class != d.refobjid`)
+	if err != nil {
+		return fmt.Errorf("query pg_depend: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var depOID, refOID uint32
+		if err := rows.Scan(&depOID, &refOID); err != nil {
+			return fmt.Errorf("scan pg_depend row: %w", err)
+		}
+		dep, depOK := byOID[depOID]
+		ref, refOK := byOID[refOID]
+		if !depOK || !refOK {
+			continue // outside our schema set (e.g. a system catalog view)
+		}
+		dep.addDependency(ref.key())
+	}
+	return rows.Err()
+}
+
+// introspectForeignKeyDependencies adds a dependency edge from each table
+// to every table its foreign keys reference, so a child table's parent is
+// always created first.
+func introspectForeignKeyDependencies(ctx context.Context, conn *pgx.Conn, entities []*entity) error {
+	byKey := make(map[string]*entity, len(entities))
+	for _, e := range entities {
+		byKey[e.key()] = e
+	}
+
+	rows, err := conn.Query(ctx, `
+		SELECT cn.nspname, c.relname, fn.nspname, fc.relname
+		FROM pg_constraint con
+		JOIN pg_class c ON c.oid = con.conrelid
+		JOIN pg_namespace cn ON cn.oid = c.relnamespace
+		JOIN pg_class fc ON fc.oid = con.confrelid
+		JOIN pg_namespace fn ON fn.oid = fc.relnamespace
+		WHERE con.contype = 'f'`)
+	if err != nil {
+		return fmt.Errorf("query FK constraints: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var schema, name, refSchema, refName string
+		if err := rows.Scan(&schema, &name, &refSchema, &refName); err != nil {
+			return fmt.Errorf("scan FK row: %w", err)
+		}
+		e, ok := byKey[schema+"."+name]
+		if !ok {
+			continue
+		}
+		e.addDependency(refSchema + "." + refName)
+	}
+	return rows.Err()
+}

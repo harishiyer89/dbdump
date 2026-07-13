@@ -90,6 +90,13 @@ func (d *Dumper) Exec(ctx context.Context, statement string) error {
 	return d.conn.Exec(ctx, statement)
 }
 
+// Finalize is a no-op for ClickHouse -- materialized views are already
+// fully live by the time RestoreNative/Exec finish (see the package doc in
+// native.go), so there's nothing left to do after schema+data load.
+func (d *Dumper) Finalize(ctx context.Context, cfg *config.Config) error {
+	return nil
+}
+
 // internalDatabases are ClickHouse-managed databases that are never
 // meaningful dump targets, so --list-databases omits them.
 var internalDatabases = map[string]bool{
