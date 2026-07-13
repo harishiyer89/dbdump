@@ -9,8 +9,11 @@ destination already has one) opens with `CREATE DATABASE IF NOT EXISTS`,
 so replaying it works against a destination that doesn't have the
 database at all yet, not just one that's merely missing tables.
 
-Currently implemented: **ClickHouse** (native TCP protocol). Postgres and
-MySQL are wired into the CLI and backend registry but not yet implemented.
+Currently implemented: **ClickHouse** (native TCP protocol, full
+`--format=sql` and `--format=native`) and **Postgres** (via
+[`pgx`](https://github.com/jackc/pgx) -- schema dump and `--format=native`
+are implemented; `--format=sql`'s data path is not yet). MySQL is wired
+into the CLI and backend registry but not yet implemented.
 
 ## Usage
 
@@ -33,12 +36,12 @@ short aliases.
 | `--password` | `-pw` | Password to connect with |
 | `--hostname` | `-hn` | Host/IP of the database server (default `localhost`) |
 | `--port-number` | `-pn` | Port to connect on (default `9000` for ClickHouse, `5432` for Postgres, `3306` for MySQL) |
-| `--http-port` | `-hport` | HTTP port for `--format=native`'s raw data streaming (default `8123`) |
+| `--http-port` | `-hport` | HTTP port for ClickHouse's `--format=native` raw data streaming (default `8123`); unused for Postgres, which streams over the same connection as everything else |
 | `--database-type` | `-dt` | `clickhouse` \| `postgres` \| `mysql` (default `clickhouse`) |
 | `--list-databases` | `-ld` | List databases available on the server and exit; no dump is taken, `--database` isn't required |
 | `--schema-only` | `-so` | Dump only `CREATE` statements, no data |
-| `--data-only` | `-do` | Dump only `INSERT` statements, no `CREATE`/`DROP` (assumes schema already exists at the destination) -- mutually exclusive with `--schema-only` |
-| `--format` | `-fmt` | `sql` (portable `INSERT` statements, default) \| `native` (ClickHouse's own wire format, fastest but ClickHouse-only; requires `--data-only` -- see below) |
+| `--data-only` | `-do` | Dump only `INSERT`/native-format data, no `CREATE`/`DROP` (assumes schema already exists at the destination) -- mutually exclusive with `--schema-only` |
+| `--format` | `-fmt` | `sql` (portable `INSERT` statements, default; ClickHouse only for now -- see below) \| `native` (the database's own binary wire format -- ClickHouse's `Native` format or Postgres's binary `COPY` format -- fastest, but tied to that engine; requires `--data-only` -- see below) |
 | `--add-drop-statement` | `-ads` | Precede each `CREATE` with `DROP ... IF EXISTS` (default `false` -- see below) |
 | `--split-insert` | `-si` | Group row data into multi-row `INSERT` statements |
 | `--split-insert-size` | `-sis` | Rows per multi-row `INSERT` (default 100; passing this implies `--split-insert`) |
@@ -74,12 +77,19 @@ dbdump -db=analytics,billing,logs -un=default -pw=secret
 # Multiple databases -> combined into a single file
 dbdump -db=analytics,billing -un=default -pw=secret -sdpd=false -o=combined.sql
 
-# Fastest possible dump (ClickHouse-only): structure as SQL, data as one Native-format zip
+# Fastest possible dump (ClickHouse): structure as SQL, data as one Native-format zip
 dbdump -db=analytics -un=default -pw=secret -so -o=schema.sql
 dbdump -db=analytics -un=default -pw=secret -do -fmt=native -o=native_dump.zip
 
 # ...and restoring that pair into another ClickHouse server
 dbdump restore -un=default -pw=secret -hn=10.0.0.6 \
+  --schema=schema.sql --data=native_dump.zip
+
+# Same fastest-path pattern against Postgres (schema dump + --format=native
+# are implemented; --format=sql's data path isn't yet -- see below)
+dbdump -db=analytics -un=postgres -pw=secret -dt=postgres -so -o=schema.sql
+dbdump -db=analytics -un=postgres -pw=secret -dt=postgres -do -fmt=native -o=native_dump.zip
+dbdump restore -un=postgres -pw=secret -hn=10.0.0.6 -dt=postgres \
   --schema=schema.sql --data=native_dump.zip
 ```
 
@@ -118,6 +128,12 @@ There's no flag to include them -- if you keep real tables in `default`,
 pass `-db=default` directly; it works fine as a dump target even though it
 doesn't show up in the `-ld` listing.
 
+For Postgres, only `template0`/`template1` are excluded -- `postgres`
+itself is a real, connectable database on most servers, so (unlike
+ClickHouse's `default`) it's left in the listing rather than filtered out.
+
+`-db=all` uses this same per-backend filtering.
+
 ## `--add-drop-statement`/`-ads`
 
 Off by default. With it off, every `CREATE` statement in the dump has no
@@ -151,7 +167,61 @@ and `Dictionary` `SOURCE(CLICKHOUSE(...))` clauses), then topologically
 sorts the result. Any dependency cycle falls back to alphabetical order for
 the affected objects, with a warning comment in the output file.
 
+## How dependency ordering works (Postgres)
+
+Postgres's own catalog views make this considerably less work than
+ClickHouse's DDL-text-parsing fallbacks: view/materialized-view
+dependencies come straight from `pg_depend`/`pg_rewrite` (which relation a
+view's query reads from), and table-to-table foreign key dependencies
+come straight from `pg_constraint` (`confrelid`, the referenced table) --
+no regex-parsing of `CREATE` statements needed for either. Both are
+combined into the same dependency graph and topologically sorted, same
+algorithm as ClickHouse (Kahn's, alphabetical tie-breaking, cycles
+reported and pushed to the end).
+
+One ordering wrinkle Postgres has that ClickHouse doesn't: a `SERIAL`
+column's sequence must exist *before* the table (so its `DEFAULT
+nextval(...)` resolves), but `ALTER SEQUENCE ... OWNED BY` -- which links
+the sequence back to its column -- needs the table to already exist. That's
+a circular requirement within a single object's own DDL, not solvable by
+reordering entities. So it's split: `CREATE SEQUENCE` is emitted in
+dependency order like everything else (the owning table depends on it,
+same as a normal FK edge), and every `ALTER SEQUENCE ... OWNED BY` is
+deferred to its own pass at the very end, after every table exists --
+the same convention `pg_dump` itself uses.
+
+Because Postgres namespaces objects as `database.schema.table` (versus
+ClickHouse's flat `database.table`), every schema referenced by a dumped
+object also gets a `CREATE SCHEMA IF NOT EXISTS` up front -- `public` is
+skipped since every database already has it, but a custom schema (like
+`shop` or `analytics`) needs to exist before anything qualified with it
+can be created. This only surfaced as a gap once tested against a real
+multi-schema database; every earlier test happened to use `public`, which
+always exists, so a missing `CREATE SCHEMA` was invisible until then.
+
+`CREATE DATABASE` has no `IF NOT EXISTS` in Postgres at all, and (unlike
+ClickHouse) it has to run from a *different* database than the one being
+created -- you can't be connected to a database and create it at the same
+time. The dump still emits a plain `CREATE DATABASE "name";` up front (no
+`IF NOT EXISTS`, matching `pg_dump`'s own convention, since there's no
+alternative syntax), but `dbdump restore` makes this idempotent on its own:
+it recognizes its own `CREATE DATABASE` statements, creates the database
+via a connection to the `postgres` maintenance database, and treats
+"already exists" (SQLSTATE `42P04`) as success -- so replaying the same
+dump twice behaves the same as it does for ClickHouse/MySQL, even though
+the raw SQL text can't express `IF NOT EXISTS` directly. Every other
+statement then routes to a connection scoped to that just-created
+database -- Postgres has no cross-database queries or `USE`, so `dbdump`
+holds one live connection per database touched during a run rather than
+switching a single connection's target the way ClickHouse does; this is
+entirely internal and invisible from the CLI.
+
 ## Materialized view data: `--dump-mv-data`
+
+This section (and the `--dump-mv-data` flag) is **ClickHouse-specific** --
+see [Materialized views and sequences (Postgres)](#materialized-views-and-sequences-postgres)
+below for how Postgres is handled instead, since it has no equivalent of a
+live materialized-view trigger at all.
 
 This is the setting most likely to bite you, so it gets its own section.
 
@@ -208,13 +278,79 @@ touched, so a destination that already has these objects defined (e.g.
 re-running a dump against a previously-loaded database) can't leave an old
 trigger running during the reload.
 
+## Materialized views and sequences (Postgres)
+
+**Materialized views.** Postgres has no equivalent of a live
+materialized-view trigger -- a Postgres materialized view is a static
+snapshot that only changes when something explicitly runs `REFRESH
+MATERIALIZED VIEW`. Worse for a naive dump/restore: Postgres flatly
+rejects loading data into one via `COPY` at all (`cannot copy to
+materialized view "..."`, verified against a real server), even though it
+physically stores rows just like a table. So there's no `--dump-mv-data`
+equivalent and no interleaved-vs-two-phase choice to make here -- instead:
+
+- A materialized view is dumped as `CREATE MATERIALIZED VIEW ... AS
+  <query> WITH NO DATA` (valid, empty-shell Postgres syntax) and is
+  **excluded from `--format=native`'s data entirely** -- there's nothing
+  to `COPY` out of a `WITH NO DATA` view, and even a populated one
+  couldn't be loaded back in via `COPY` regardless.
+- After `dbdump restore` finishes loading `--data`, a new step --
+  `Dumper.Finalize` -- runs `REFRESH MATERIALIZED VIEW` for every
+  materialized view Postgres's own catalog (`pg_matviews.ispopulated =
+  false`) still shows as unpopulated. No dumped-object bookkeeping is
+  needed for this; Postgres already tracks which ones need it.
+- This *recomputes* the view against whatever base-table data was just
+  restored, rather than replaying a snapshot from dump time -- which is
+  strictly more correct, not a compromise: a materialized view is exactly
+  as stale as its last refresh anyway, so recomputing it fresh against the
+  data that's actually there now can only be more accurate than blindly
+  reloading old cached output.
+
+One ordering detail this depends on: `Finalize` only runs when a given
+`dbdump restore` invocation actually loaded `--data`. A schema-only
+restore leaves every materialized view `WITH NO DATA` and does *not* try
+to refresh it (there's no base-table data yet to refresh it *against*) --
+otherwise a later, separate `--data-only` restore invocation would find
+the view already marked populated (even though it was refreshed empty)
+and skip it, leaving it permanently stale. This was caught by testing the
+common two-step "load structure, then data separately" workflow end to
+end, not just a single combined `--schema --data` invocation.
+
+**Sequences.** A `SERIAL` column's separately-owned sequence, and a
+`GENERATED ... AS IDENTITY` column's implicitly-created one, are both
+handled, but differently, because Postgres treats them differently:
+
+- A `SERIAL` column's sequence is dumped as its own entity (`CREATE
+  SEQUENCE`), restored to its dump-time counter value via `setval()`, and
+  linked back to its column via a deferred `ALTER SEQUENCE ... OWNED BY`
+  (see [How dependency ordering works (Postgres)](#how-dependency-ordering-works-postgres)
+  for why that's deferred).
+- A `GENERATED ... AS IDENTITY` column's sequence is created implicitly by
+  its `CREATE TABLE` statement -- there's no separate `CREATE SEQUENCE` to
+  emit for it. But `COPY` (unlike a normal `INSERT`) never touches an
+  identity sequence's counter, so without help, a table restored via
+  `--format=native` would keep every identity sequence sitting at its
+  fresh initial value even after real rows were loaded -- and the next
+  ordinary `INSERT` after that would immediately collide with an id
+  that's already present (`duplicate key value violates unique
+  constraint`, reproduced live against a real table before this was
+  fixed). Each identity column's current sequence value is captured at
+  dump time and restored via the same `setval()` mechanism, emitted right
+  after the schema loads (this only needs the sequence to exist, which
+  the `CREATE TABLE` already took care of -- unlike `OWNED BY`, it
+  doesn't need to wait for data).
+
 ## Splitting structure and data: `--schema-only`/`-so` and `--data-only`/`-do`
 
 Mutually exclusive. `--schema-only` writes every `CREATE` (and `DROP`, if
 `--add-drop-statement` is set) with no `INSERT` statements at all.
-`--data-only` is the mirror image: every `INSERT`, no `CREATE`/`DROP`,
-on the assumption that the schema (including any materialized views)
-already exists at the destination.
+`--data-only` is the mirror image: every `INSERT`/native-format data, no
+`CREATE`/`DROP`, on the assumption that the schema (including any
+materialized views) already exists at the destination. This flag pair
+itself is shared across backends; the paragraphs below describing *why*
+materialized views come out right are ClickHouse-specific -- the Postgres
+mechanism (`Finalize` refreshing views after data loads) is covered in
+[Materialized views and sequences (Postgres)](#materialized-views-and-sequences-postgres).
 
 This pairs naturally with the default `--dump-mv-data=false` behavior
 above: load a `--schema-only` dump first (creating every materialized
@@ -233,40 +369,46 @@ already-loaded MV's trigger do that work.
 
 ## Fastest dumps: `--format=native` and `dbdump restore`
 
-`--format=native` (with `-do`) writes each table's data in ClickHouse's
-own `Native` wire format instead of `INSERT` statements. Measured
-speedups: **~3x faster / ~4x smaller** in local testing on a 2M-row
-table, and **~10x faster on a real production dump** (a database that
-took the SQL path 26 minutes finished in 2m41s over `--format=native`;
-`done in 2m41.573s (10 table(s) total)`). The gap widens with table size,
-because the SQL path's per-row cost is roughly constant per row while the
-`Native` path's per-row cost is close to zero -- see the design section
-below for why. That speed has real costs, though: the output isn't SQL,
-isn't portable to anything but ClickHouse, and isn't human-readable. Use
-`--format=sql` (the default) when portability or readability matters more
-than raw speed; use `native` for ClickHouse-to-ClickHouse migrations
-where it doesn't.
+`--format=native` (with `-do`) writes each table's data in the target
+database's own binary wire format instead of portable `INSERT`
+statements -- ClickHouse's `Native` format, or Postgres's binary `COPY`
+format, depending on `--database-type`. Measured speedups on ClickHouse:
+**~3x faster / ~4x smaller** in local testing on a 2M-row table, and
+**~10x faster on a real production dump** (a database that took the SQL
+path 26 minutes finished in 2m41s over `--format=native`; `done in
+2m41.573s (10 table(s) total)`). The gap widens with table size, because
+the SQL path's per-row cost is roughly constant per row while the native
+path's per-row cost is close to zero -- see the design sections below for
+why. That speed has real costs, though: the output isn't SQL, isn't
+portable to a different database engine, and isn't human-readable. Use
+`--format=sql` (the default, ClickHouse-only for now) when portability or
+readability matters more than raw speed; use `native` for same-engine
+migrations where it doesn't.
 
 **Restore/import performance has not yet been measured against a
 production-scale dump** -- the numbers above are dump-side only. Import
-speed will depend on how fast ClickHouse's own `INSERT ... FORMAT Native`
-parsing is server-side, which is a different bottleneck than the dump
-side's client-side work.
+speed will depend on how fast the destination server's own binary-format
+parsing is, which is a different bottleneck than the dump side's
+client-side work.
 
 The output is always a single `.zip` archive per database -- one
-`<database>/<table>.native` entry per table -- never a loose directory of
-per-table files, so it's one thing to `scp`/`rsync`/move around regardless
-of how many tables a database has. `--compress=zip` DEFLATE-compresses
-the entries inside; `--compress=none` (the default) stores them raw, but
-it's still one `.zip` file either way. `--compress=gzip` isn't supported
-here (gzip has no notion of "many named entries in one stream" the way
-zip does) and is rejected with an error explaining the alternative.
+`<database>/<table>.native` entry per table (for Postgres, the entry name
+includes the schema too: `<database>/<schema>.<table>.native`) -- never a
+loose directory of per-table files, so it's one thing to `scp`/`rsync`/
+move around regardless of how many tables a database has. `--compress=zip`
+DEFLATE-compresses the entries inside; `--compress=none` (the default)
+stores them raw, but it's still one `.zip` file either way.
+`--compress=gzip` isn't supported here (gzip has no notion of "many named
+entries in one stream" the way zip does) and is rejected with an error
+explaining the alternative.
 
-Because `Native`-format files carry no schema, `--format=native` requires
+Because native-format files carry no schema, `--format=native` requires
 `--data-only` and is meant to be paired with a separate `--schema-only`
-SQL dump, exactly like the `--schema-only`/`--data-only` pairing above --
-the same live-trigger repopulation story for materialized views applies
-here too.
+dump, exactly like the `--schema-only`/`--data-only` pairing above -- for
+ClickHouse, the same live-trigger repopulation story for materialized
+views applies here too; for Postgres, materialized views are excluded
+from `--format=native`'s output entirely and repopulated a different way
+(see [Materialized views and sequences (Postgres)](#materialized-views-and-sequences-postgres)).
 
 ### Design: how the dump side actually works
 
@@ -357,6 +499,58 @@ it was DEFLATE-compressed or stored raw, so this works the same way for
 either `--compress` setting the dump used. Run `dbdump restore` with no
 arguments for its full flag reference.
 
+### Postgres: binary `COPY` internals
+
+The dump/restore CLI usage is identical to ClickHouse's above (same
+flags, same `.zip` layout, same `dbdump restore --schema --data`
+invocation -- just add `-dt=postgres`); everything below is what happens
+underneath it.
+
+**Same idea, Postgres's own primitive.** Postgres's binary `COPY` format
+plays the same role ClickHouse's `Native` format does: `COPY (SELECT *
+FROM table) TO STDOUT (FORMAT binary)` gets the server's own binary tuple
+encoding directly, and `dbdump` copies those bytes straight into the zip
+entry -- no per-row scanning or text formatting. Restoring is the mirror
+image: `COPY table FROM STDIN (FORMAT binary)`.
+
+**One connection, not two.** ClickHouse needed a second HTTP connection
+because its native-protocol Go driver doesn't expose raw undecoded bytes.
+Postgres doesn't have that limitation: `pgx`'s `PgConn.CopyTo`/`CopyFrom`
+stream raw `COPY` bytes over the same connection used for everything
+else, so there's no `--http-port` equivalent needed for Postgres --
+metadata and data both go over one connection per database (see [How
+dependency ordering works (Postgres)](#how-dependency-ordering-works-postgres)
+for why it's one connection *per database* rather than one connection
+total).
+
+**Chunking a large table.** Postgres tables have no sorting-key concept
+like ClickHouse's `MergeTree` `ORDER BY`, so the table's primary key (or
+first usable unique index) is used as the split column instead -- a table
+with neither falls back to a single unchunked fetch, same shape as
+ClickHouse's fallback for an unsupported key type. Range boundaries come
+from `pg_stats.histogram_bounds`, which `ANALYZE` already maintains --
+reading it is a metadata lookup, not a table scan, cheaper even than
+ClickHouse's single `quantiles()` pass. If the histogram is empty (a
+table that's never been analyzed, or too small/uniform to have one),
+this falls back to `percentile_disc(...)  WITHIN GROUP (ORDER BY key)`,
+a single aggregate pass, same shape as ClickHouse's own fallback. Same
+256-range cap, same non-overlapping `WHERE`-predicate construction, same
+buffer-the-whole-range-before-writing retry safety as the ClickHouse path.
+
+**The concatenation gotcha ClickHouse's format doesn't have.** Each
+`COPY TO STDOUT` response is a fully self-contained stream: an 11-byte
+signature, a 4-byte flags field, a 4-byte header-extension-length field
+(19 bytes total, all fixed and effectively always zero beyond the
+signature), and a 2-byte end-of-data marker at the very end. Naively
+appending two ranges' raw output the way ClickHouse's `Native` blocks can
+just be concatenated produces a stream with a spurious *mid-file* EOF
+marker -- verified live against a real server, which rejects it outright
+with `received copy data after EOF marker`. So each range's 19-byte
+header and 2-byte trailer are stripped before its rows are appended to
+the entry, and the entry gets exactly one header (written once, up
+front) and one trailer (written once, at the very end, after every
+range) instead.
+
 ## Data dump semantics (ClickHouse)
 
 - Plain `View`s have no storage of their own and are never dumped with data.
@@ -370,7 +564,29 @@ arguments for its full flag reference.
   through the view's own name instead (`INSERT INTO db.mv_name ...`, which
   ClickHouse routes to whatever internal storage is currently attached).
 
+## Data dump semantics (Postgres)
+
+- Plain views have no storage of their own and are never dumped with data.
+- Materialized views are dumped `WITH NO DATA` and excluded from
+  `--format=native`'s data entirely, then repopulated by `dbdump
+  restore`'s `Finalize` step -- see
+  [Materialized views and sequences (Postgres)](#materialized-views-and-sequences-postgres).
+- Sequences (both `SERIAL`-owned and identity-column) have no row data of
+  their own; their current counter value is captured and restored as
+  part of the schema dump instead of as `--format=native` data -- see the
+  same section above.
+- Foreign tables and standalone (not column-owned) sequences aren't
+  introspected yet -- see [Known limitations](#known-limitations).
+
 ## Large tables: `--fetch-batch-size`/`-fbs` and `--fetch-retries`/`-fr`
+
+This section describes the **ClickHouse `--format=sql` data path's**
+cursor-based chunking specifically. `--fetch-batch-size`/`-fbs` and
+`--fetch-retries`/`-fr` are shared flags, but `--format=native`'s
+chunking (both backends) works differently and is covered in its own
+section above -- range-based rather than cursor-based, since neither
+native format lets `dbdump` decode a chunk's last row to build the next
+chunk's query.
 
 A table with a usable sorting key (i.e. `system.tables.sorting_key` isn't
 empty or `tuple()` -- true for essentially every real MergeTree-family
@@ -440,6 +656,25 @@ per-chunk compression work happens as data streams in.
   `String` -- so a table whose leading key column is such a type dumps
   as a single unchunked fetch instead of being chunked, which reintroduces
   the original large-table timeout risk for that specific table.
+- **Postgres:** `--format=sql`'s data path (portable `INSERT` statements)
+  isn't implemented yet -- `Dump()` returns a clear error if you ask for
+  it without `--schema-only`. Use `--format=native` (paired with
+  `--schema-only`) in the meantime.
+- **Postgres:** foreign tables and standalone (not column-owned)
+  sequences aren't introspected or dumped.
+- **Postgres:** `--format=native` chunking splits on the table's primary
+  key (or first usable unique index) only; a table with neither falls
+  back to a single unchunked fetch, same tradeoff as ClickHouse's
+  unsupported-key-type case above.
+- **Postgres:** a `SERIAL` or identity column's default/generation
+  expression is deparsed by Postgres itself (`pg_get_expr`), which
+  schema-qualifies the sequence name only when it isn't resolvable
+  through the connection's current `search_path` at dump time. In the
+  overwhelmingly common case (default `search_path`, sequence in the same
+  schema as its table) this round-trips correctly regardless of the
+  restore target's `search_path`, but a customized `search_path` at dump
+  time could in principle produce an unqualified reference that only
+  resolves under a matching `search_path` at restore time.
 
 ## Development
 
