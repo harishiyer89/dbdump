@@ -418,9 +418,15 @@ func printUsage(fs *flag.FlagSet) {
 
 Usage:
   dbdump -db=<database> -un=<username> -pw=<password> [options]
+  dbdump restore -un=<username> -pw=<password> [--schema=schema.sql] [--data=dump.zip]
 
 Long-form flags take two dashes (--database); short aliases take one (-db).
 Both -flag and --flag work for any flag -- this is just the documented style.
+
+"restore" is a separate subcommand for loading a schema.sql and/or a
+--format=native .zip archive (produced by this same tool) back into a
+database -- see the last two Examples below, or run "dbdump restore"
+with no arguments for its own full flag reference.
 
 Connection:
   --database, -db          Name of the database to dump; comma-separated for multiple
@@ -440,10 +446,12 @@ Dump behavior:
   --schema-only, -so       Dump only CREATE statements, no data
   --data-only, -do         Dump only INSERT statements, no CREATE/DROP (assumes schema
                            already exists at the destination)
-  --format, -fmt           sql (portable INSERT statements, default) | native (ClickHouse's
-                           own wire format, fastest but ClickHouse-only; requires --data-only,
-                           pair with a separate --schema-only SQL dump; writes one file per
-                           table into a directory instead of one .sql file -- see README)
+  --format, -fmt           sql (portable INSERT statements, default; ClickHouse only for
+                           now) | native (the database's own binary wire format --
+                           ClickHouse's Native format or Postgres's binary COPY format --
+                           fastest but tied to that engine; requires --data-only, pair
+                           with a separate --schema-only dump; packs every table into one
+                           .zip archive instead of one .sql file -- see README)
   --add-drop-statement, -ads  Precede each CREATE with DROP ... IF EXISTS (default false:
                            CREATE fails loudly on a conflict instead of silently replacing it)
   --split-insert, -si      Group row data into multi-row INSERT statements
@@ -500,5 +508,13 @@ Examples:
 
   # Full recreate-from-scratch: drop-and-replace every object before its CREATE
   dbdump -db=analytics -un=default -pw=secret -ads
+
+  # Fastest dump: structure as SQL, data as one native-format zip (see README)
+  dbdump -db=analytics -un=default -pw=secret -so -o=schema.sql
+  dbdump -db=analytics -un=default -pw=secret -do -fmt=native -o=native_dump.zip
+
+  # ...and restoring that pair into another server (add -dt=postgres for Postgres)
+  dbdump restore -un=default -pw=secret -hn=10.0.0.6 \
+    --schema=schema.sql --data=native_dump.zip
 `)
 }
