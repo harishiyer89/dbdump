@@ -1,0 +1,314 @@
+// Cross-engine, engine-neutral dump/restore (--format=portable). See
+// internal/schema and internal/portable's package docs for the overall
+// design, and clickhouse/xportable.go for the reverse direction.
+package postgres
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"strconv"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/littlebitlabs/dbdump/internal/config"
+	"github.com/littlebitlabs/dbdump/internal/portable"
+	"github.com/littlebitlabs/dbdump/internal/schema"
+)
+
+// portableTables introspects cfg.Database and returns the tables to
+// include -- same shared filtering entity.hasData() already does for
+// --format=native: views/matviews/sequences are skipped (with a warning
+// for views/matviews; sequences have no row data of their own).
+func portableTables(ctx context.Context, conn *pgx.Conn, database string) ([]*entity, error) {
+	entities, err := introspect(ctx, conn)
+	if err != nil {
+		return nil, fmt.Errorf("postgres: introspect database %q: %w", database, err)
+	}
+	var tables []*entity
+	for _, e := range entities {
+		switch e.Kind {
+		case kindTable:
+			tables = append(tables, e)
+		case kindView, kindMatview:
+			fmt.Fprintf(os.Stderr, "warning: %s has no portable equivalent, not included (skipped)\n", e.qualifiedName())
+		case kindSequence:
+			// No sequence concept in every destination; the owning
+			// column's already-generated values still transfer as plain data.
+		}
+	}
+	return tables, nil
+}
+
+func toSchemaTables(tables []*entity) []schema.Table {
+	out := make([]schema.Table, 0, len(tables))
+	for _, e := range tables {
+		var cols []schema.Column
+		for _, c := range e.Columns {
+			t, ok := schema.ParsePGType(c.Type)
+			if !ok {
+				fmt.Fprintf(os.Stderr, "warning: %s.%s: column %q has type %q with no recognized neutral equivalent, mapped to string\n", e.Schema, e.Name, c.Name, c.Type)
+				t = schema.Type{Kind: schema.KindString}
+			}
+			col := schema.Column{Name: c.Name, Type: t, Nullable: !c.NotNull}
+			if c.Default != "" {
+				col.Default = &schema.Expr{SourceDialect: string(config.Postgres), Text: c.Default}
+			}
+			cols = append(cols, col)
+		}
+		out = append(out, schema.Table{Schema: e.Schema, Name: e.Name, Columns: cols, OrderKey: e.PrimaryKey})
+	}
+	return out
+}
+
+// DumpPortableSchema writes cfg.Database's schema as engine-neutral JSON.
+func (d *Dumper) DumpPortableSchema(ctx context.Context, w io.Writer, cfg *config.Config) error {
+	conn, err := d.ensureDB(ctx, cfg.Database)
+	if err != nil {
+		return err
+	}
+	tables, err := portableTables(ctx, conn, cfg.Database)
+	if err != nil {
+		return err
+	}
+
+	db := schema.Database{Name: cfg.Database, Tables: toSchemaTables(tables)}
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(db)
+}
+
+// DumpPortableData writes cfg.Database's data in the neutral binary row
+// format.
+func (d *Dumper) DumpPortableData(ctx context.Context, w io.Writer, cfg *config.Config) error {
+	conn, err := d.ensureDB(ctx, cfg.Database)
+	if err != nil {
+		return err
+	}
+	tables, err := portableTables(ctx, conn, cfg.Database)
+	if err != nil {
+		return err
+	}
+	schemaTables := toSchemaTables(tables)
+
+	pw := portable.NewWriter(w)
+	for i, e := range tables {
+		cols := schemaTables[i].Columns
+		if err := pw.WriteTable(e.Name, cols); err != nil {
+			return fmt.Errorf("postgres: write table header for %s: %w", e.Name, err)
+		}
+		rowCount, err := streamTableRows(ctx, conn, pw, e, cols)
+		if err != nil {
+			return fmt.Errorf("postgres: stream data for %s: %w", e.qualifiedName(), err)
+		}
+		if err := pw.EndTable(); err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "  %s: %d row(s)\n", e.qualifiedName(), rowCount)
+	}
+	return pw.Close()
+}
+
+func streamTableRows(ctx context.Context, conn *pgx.Conn, pw *portable.Writer, e *entity, cols []schema.Column) (int, error) {
+	query := fmt.Sprintf("SELECT * FROM %s", e.qualifiedName())
+	rows, err := conn.Query(ctx, query)
+	if err != nil {
+		return 0, fmt.Errorf("select data: %w", err)
+	}
+	defer rows.Close()
+
+	rowCount := 0
+	for rows.Next() {
+		vals, err := rows.Values()
+		if err != nil {
+			return rowCount, fmt.Errorf("scan row %d: %w", rowCount+1, err)
+		}
+		if err := pw.WriteRow(cols, vals); err != nil {
+			return rowCount, err
+		}
+		rowCount++
+	}
+	return rowCount, rows.Err()
+}
+
+// ApplyPortableSchema renders db into Postgres DDL and applies it.
+func (d *Dumper) ApplyPortableSchema(ctx context.Context, cfg *config.Config, db *schema.Database) error {
+	// Mirrors Exec()'s own CREATE DATABASE handling: create it via the
+	// maintenance connection, treating "already exists" as success, then
+	// route everything else to a connection scoped to it.
+	if err := d.Exec(ctx, fmt.Sprintf("CREATE DATABASE %s", quoteIdent(db.Name))); err != nil {
+		return fmt.Errorf("postgres: create database %q: %w", db.Name, err)
+	}
+
+	seenSchemas := map[string]bool{"public": true}
+	for _, t := range db.Tables {
+		schemaName := t.Schema
+		if schemaName == "" {
+			schemaName = "public"
+		}
+		if !seenSchemas[schemaName] {
+			seenSchemas[schemaName] = true
+			if err := d.Exec(ctx, fmt.Sprintf("CREATE SCHEMA IF NOT EXISTS %s", quoteIdent(schemaName))); err != nil {
+				return fmt.Errorf("postgres: create schema %q: %w", schemaName, err)
+			}
+		}
+		if err := d.Exec(ctx, renderCreateTable(schemaName, t)); err != nil {
+			return fmt.Errorf("postgres: create table %s.%s: %w", schemaName, t.Name, err)
+		}
+	}
+	return nil
+}
+
+func renderCreateTable(pgSchema string, t schema.Table) string {
+	var lines []string
+	var pkCols []string
+	for _, c := range t.Columns {
+		line := quoteIdent(c.Name) + " " + c.Type.RenderPG()
+		if c.Default != nil {
+			if text, ok := schema.RenderDefault(c.Default); ok {
+				line += " DEFAULT " + text
+			} else {
+				fmt.Fprintf(os.Stderr, "warning: %s.%s: column %q's DEFAULT %q has no portable equivalent, dropped (column becomes nullable with no default)\n", pgSchema, t.Name, c.Name, c.Default.Text)
+				c.Nullable = true
+			}
+		}
+		if !c.Nullable {
+			line += " NOT NULL"
+		}
+		lines = append(lines, "    "+line)
+	}
+	// Deliberately NOT a PRIMARY KEY: a source's OrderKey (ClickHouse's
+	// ORDER BY, most commonly) has no uniqueness guarantee -- see
+	// schema.Table.OrderKey's doc. A plain index gives back some of the
+	// query-performance intent without rejecting legitimately duplicate
+	// key values on load.
+	if len(t.OrderKey) > 0 {
+		for _, c := range t.OrderKey {
+			pkCols = append(pkCols, quoteIdent(c))
+		}
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "CREATE TABLE %s.%s (\n%s\n)", quoteIdent(pgSchema), quoteIdent(t.Name), strings.Join(lines, ",\n"))
+	if len(pkCols) > 0 {
+		fmt.Fprintf(&b, ";\nCREATE INDEX ON %s.%s (%s)", quoteIdent(pgSchema), quoteIdent(t.Name), strings.Join(pkCols, ", "))
+	}
+	return b.String()
+}
+
+// LoadPortableData reads the neutral binary row format and bulk-loads it
+// via pgx's binary COPY protocol (not SQL text).
+func (d *Dumper) LoadPortableData(ctx context.Context, cfg *config.Config, r io.Reader) error {
+	conn, err := d.ensureDB(ctx, cfg.Database)
+	if err != nil {
+		return err
+	}
+
+	pr := portable.NewReader(r)
+	for {
+		name, cols, ok, err := pr.NextTable()
+		if err != nil {
+			return fmt.Errorf("postgres: read table header: %w", err)
+		}
+		if !ok {
+			return nil
+		}
+
+		schemaName, tableName, ok := strings.Cut(name, ".")
+		if !ok {
+			schemaName, tableName = "public", name
+		}
+		colNames := make([]string, len(cols))
+		for i, c := range cols {
+			colNames[i] = c.Name
+		}
+
+		var readErr error
+		rowCount := 0
+		src := pgx.CopyFromFunc(func() ([]any, error) {
+			values, ok, err := pr.NextRow(cols)
+			if err != nil {
+				readErr = err
+				return nil, err
+			}
+			if !ok {
+				return nil, nil
+			}
+			converted := make([]any, len(values))
+			for i, v := range values {
+				converted[i], err = pgGoValue(v, cols[i].Type)
+				if err != nil {
+					readErr = err
+					return nil, err
+				}
+			}
+			rowCount++
+			return converted, nil
+		})
+
+		_, err = conn.CopyFrom(ctx, pgx.Identifier{schemaName, tableName}, colNames, src)
+		if err != nil {
+			if readErr != nil {
+				return fmt.Errorf("postgres: load %s: %w", name, readErr)
+			}
+			return fmt.Errorf("postgres: load %s: %w", name, err)
+		}
+		fmt.Fprintf(os.Stderr, "  %s: %d row(s)\n", name, rowCount)
+	}
+}
+
+// pgGoValue converts a portable-decoded canonical value (see
+// internal/portable's doc) into the concrete Go type pgx's CopyFrom
+// expects for the given neutral type.
+func pgGoValue(v any, t schema.Type) (any, error) {
+	if v == nil {
+		return nil, nil
+	}
+	switch t.Kind {
+	case schema.KindInt:
+		return v.(int64), nil // pgx accepts int64 for any integer-family column via implicit assignment casting
+	case schema.KindUint:
+		n := v.(uint64)
+		if t.Width > 32 {
+			// A full 64-bit unsigned value (e.g. a UInt64 hash column)
+			// can exceed math.MaxInt64, which int64 can't represent --
+			// RenderPG maps this width to numeric(20,0), so hand it a
+			// decimal text literal instead (same path as KindDecimal
+			// below; pgx's binary COPY encodes a numeric destination
+			// from a text string fine).
+			return strconv.FormatUint(n, 10), nil
+		}
+		return int64(n), nil // fits any narrower integer-family column via implicit assignment casting
+	case schema.KindFloat:
+		return v.(float64), nil
+	case schema.KindDecimal:
+		s := v.(string)
+		return s, nil // pgx/Postgres parse a text numeric literal via CopyFrom's binary encoder fine
+	case schema.KindArray:
+		return pgArray(v, t)
+	default:
+		// String/Bytes/UUID/INet/JSON/Bool/Date/DateTime all already
+		// decode to the exact Go type pgx expects (string, bool, time.Time).
+		return v, nil
+	}
+}
+
+func pgArray(v any, t schema.Type) (any, error) {
+	elems := v.([]any)
+	elemType := schema.Type{Kind: schema.KindString}
+	if t.Elem != nil {
+		elemType = *t.Elem
+	}
+	out := make([]string, len(elems))
+	for i, e := range elems {
+		cv, err := pgGoValue(e, elemType)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = fmt.Sprint(cv)
+	}
+	return out, nil
+}

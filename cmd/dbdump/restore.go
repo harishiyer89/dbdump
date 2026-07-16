@@ -3,6 +3,7 @@ package main
 import (
 	"archive/zip"
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/littlebitlabs/dbdump/internal/config"
 	"github.com/littlebitlabs/dbdump/internal/dumper"
+	"github.com/littlebitlabs/dbdump/internal/schema"
 )
 
 // restoreArgs holds the parsed flags for the `dbdump restore` subcommand.
@@ -22,8 +24,9 @@ type restoreArgs struct {
 	Password     string
 	DatabaseType config.DatabaseType
 
-	SchemaPath string // optional path to a schema.sql produced by `dbdump -so`
-	DataPath   string // optional path to the .zip archive produced by `dbdump -do -fmt=native`
+	SchemaPath string // optional path to a schema.sql or .dbschema produced by `dbdump -so`
+	DataPath   string // optional path to the .zip (native) or .dbdata (portable) produced by `dbdump -do`
+	Database   string // destination database name; required for a .dbdata-only restore (no --schema given)
 
 	FetchRetries int
 }
@@ -47,6 +50,7 @@ func runRestore(args []string) error {
 		Password:     rargs.Password,
 		DatabaseType: rargs.DatabaseType,
 		FetchRetries: rargs.FetchRetries,
+		Database:     rargs.Database,
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -58,15 +62,46 @@ func runRestore(args []string) error {
 	}
 	defer d.Close()
 
+	portableSchema := strings.HasSuffix(rargs.SchemaPath, ".dbschema")
+	portableData := strings.HasSuffix(rargs.DataPath, ".dbdata")
+	if rargs.SchemaPath != "" && rargs.DataPath != "" && portableSchema != portableData {
+		return fmt.Errorf("--schema and --data must both be portable (.dbschema/.dbdata) or both same-engine (schema.sql/.zip), not a mix")
+	}
+
 	if rargs.SchemaPath != "" {
-		if err := restoreSchema(ctx, d, rargs.SchemaPath); err != nil {
-			return err
+		if portableSchema {
+			db, err := loadPortableSchemaFile(rargs.SchemaPath)
+			if err != nil {
+				return err
+			}
+			if connCfg.Database == "" {
+				connCfg.Database = db.Name
+			}
+			fmt.Fprintf(os.Stderr, "applying portable schema from %s (database %q, %d table(s)) -> %s...\n", rargs.SchemaPath, db.Name, len(db.Tables), rargs.DatabaseType)
+			start := time.Now()
+			if err := d.ApplyPortableSchema(ctx, connCfg, db); err != nil {
+				return err
+			}
+			fmt.Fprintf(os.Stderr, "schema applied in %s\n", time.Since(start).Round(time.Millisecond))
+		} else {
+			if err := restoreSchema(ctx, d, rargs.SchemaPath); err != nil {
+				return err
+			}
 		}
 	}
 
 	if rargs.DataPath != "" {
-		if err := restoreData(ctx, d, connCfg, rargs.DataPath); err != nil {
-			return err
+		if portableData {
+			if connCfg.Database == "" {
+				return fmt.Errorf("--database (or -db) is required to load %s without a paired --schema", rargs.DataPath)
+			}
+			if err := restorePortableData(ctx, d, connCfg, rargs.DataPath); err != nil {
+				return err
+			}
+		} else {
+			if err := restoreData(ctx, d, connCfg, rargs.DataPath); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -129,6 +164,39 @@ func restoreData(ctx context.Context, d dumper.Dumper, cfg *config.Config, zipPa
 			return fmt.Errorf("load %s.%s: %w", e.Database, e.Table, err)
 		}
 		fmt.Fprintf(os.Stderr, " done in %s\n", time.Since(fStart).Round(time.Millisecond))
+	}
+	fmt.Fprintf(os.Stderr, "done in %s\n", time.Since(start).Round(time.Millisecond))
+	return nil
+}
+
+// loadPortableSchemaFile reads a .dbschema file (the engine-neutral JSON IR
+// produced by `dbdump -so -fmt=portable`) into memory.
+func loadPortableSchemaFile(path string) (*schema.Database, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", path, err)
+	}
+	var db schema.Database
+	if err := json.Unmarshal(raw, &db); err != nil {
+		return nil, fmt.Errorf("parse %s: %w", path, err)
+	}
+	return &db, nil
+}
+
+// restorePortableData loads a .dbdata file (the engine-neutral binary row
+// format produced by `dbdump -do -fmt=portable`) via the destination
+// backend's own bulk-insert API (LoadPortableData) -- not SQL text.
+func restorePortableData(ctx context.Context, d dumper.Dumper, cfg *config.Config, dataPath string) error {
+	f, err := os.Open(dataPath)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", dataPath, err)
+	}
+	defer f.Close()
+
+	fmt.Fprintf(os.Stderr, "loading portable data from %s (database %q)...\n", dataPath, cfg.Database)
+	start := time.Now()
+	if err := d.LoadPortableData(ctx, cfg, f); err != nil {
+		return fmt.Errorf("load %s: %w", dataPath, err)
 	}
 	fmt.Fprintf(os.Stderr, "done in %s\n", time.Since(start).Round(time.Millisecond))
 	return nil
@@ -227,8 +295,12 @@ func parseRestoreArgs(args []string) (*restoreArgs, error) {
 	fs.StringVar(&schemaPath2, "s", "", "Alias for --schema")
 
 	var dataPath, dataPath2 string
-	fs.StringVar(&dataPath, "data", "", "Path to the .zip archive produced by dbdump -do -fmt=native")
+	fs.StringVar(&dataPath, "data", "", "Path to the .zip (native) or .dbdata (portable) produced by dbdump -do")
 	fs.StringVar(&dataPath2, "d", "", "Alias for --data")
+
+	var database, database2 string
+	fs.StringVar(&database, "database", "", "Destination database name; required for a .dbdata-only restore (no --schema)")
+	fs.StringVar(&database2, "db", "", "Alias for --database")
 
 	var fetchRetries, fetchRetries2 int
 	fs.IntVar(&fetchRetries, "fetch-retries", 5, "Retry attempts per table/statement on a transient network error")
@@ -249,6 +321,7 @@ func parseRestoreArgs(args []string) (*restoreArgs, error) {
 		DatabaseType: config.DatabaseType(strings.ToLower(firstNonEmptyString(dbType2, dbType))),
 		SchemaPath:   firstNonEmptyString(schemaPath2, schemaPath),
 		DataPath:     firstNonEmptyString(dataPath2, dataPath),
+		Database:     firstNonEmptyString(database2, database),
 	}
 	ra.Port = port
 	if port2 != 0 {
@@ -271,8 +344,8 @@ func parseRestoreArgs(args []string) (*restoreArgs, error) {
 	if ra.SchemaPath == "" && ra.DataPath == "" {
 		return nil, fmt.Errorf("pass --schema and/or --data")
 	}
-	if ra.DataPath != "" && !strings.HasSuffix(ra.DataPath, ".zip") {
-		return nil, fmt.Errorf("--data must be a .zip archive produced by dbdump -do -fmt=native, got %q", ra.DataPath)
+	if ra.DataPath != "" && !strings.HasSuffix(ra.DataPath, ".zip") && !strings.HasSuffix(ra.DataPath, ".dbdata") {
+		return nil, fmt.Errorf("--data must be a .zip (dbdump -do -fmt=native) or .dbdata (dbdump -do -fmt=portable) file, got %q", ra.DataPath)
 	}
 
 	return ra, nil
@@ -288,29 +361,41 @@ func firstNonEmptyString(vals ...string) string {
 }
 
 func printRestoreUsage(fs *flag.FlagSet) {
-	fmt.Fprintf(os.Stderr, `dbdump restore - load a schema.sql and/or a Native-format zip archive
-(from dbdump -do -fmt=native) back into a database
+	fmt.Fprintf(os.Stderr, `dbdump restore - load a schema and/or data dump back into a database.
+Accepts either a same-engine dump (schema.sql + .zip, from -fmt=native) or
+an engine-neutral portable dump (.dbschema + .dbdata, from -fmt=portable) --
+--database-type/-dt chooses the destination for a portable restore, and
+doesn't need to match whatever engine the dump was taken from.
 
 Usage:
-  dbdump restore -un=<username> -pw=<password> [--schema=schema.sql] [--data=dump.zip]
+  dbdump restore -un=<username> -pw=<password> [--schema=<path>] [--data=<path>]
 
 Flags:
   --hostname, -hn          Host/IP of the database server (default "localhost")
   --port-number, -pn       Native protocol port, used to apply --schema (default 9000)
   --http-port, -hport      HTTP port, used to load --data (default 8123)
   --database-type, -dt     clickhouse | postgres | mysql (default "clickhouse")
+                           For a portable restore, this is the destination -- it can
+                           differ from whichever engine produced the dump.
   --username, -un          Username to connect with (required)
   --password, -pw          Password to connect with
-  --schema, -s             Path to a schema.sql produced by "dbdump -so", applied first
-  --data, -d               Path to the .zip archive produced by "dbdump -do -fmt=native"
-                           (one <database>/<table>.native entry per table)
+  --schema, -s             Path to a schema.sql ("dbdump -so") or .dbschema
+                           ("dbdump -so -fmt=portable"), applied first
+  --data, -d               Path to the .zip ("dbdump -do -fmt=native", one
+                           <database>/<table>.native entry per table) or .dbdata
+                           ("dbdump -do -fmt=portable")
+  --database, -db          Destination database name; required for a .dbdata --data
+                           given without a --schema (the .dbschema is otherwise the
+                           only place the database name comes from)
   --fetch-retries, -fr     Retry attempts per table/statement on a transient network
                            error (default 5)
 
-At least one of --schema/--data is required; both may be given together.
+At least one of --schema/--data is required; both may be given together. When
+both are given, they must both be same-engine (schema.sql/.zip) or both
+portable (.dbschema/.dbdata) -- not a mix.
 
 Examples:
-  # Full restore: structure, then data
+  # Full restore: structure, then data (same engine as the dump)
   dbdump restore -un=default -pw=secret --schema=schema.sql --data=native_dump.zip
 
   # Schema only
@@ -318,5 +403,12 @@ Examples:
 
   # Data only, onto a database that already has the schema
   dbdump restore -un=default -pw=secret --data=native_dump.zip
+
+  # Portable restore onto a different engine than it was dumped from
+  dbdump restore -dt=postgres -un=postgres -pw=secret \
+    --schema=schema.dbschema --data=data.dbdata
+
+  # Portable data-only restore (--database required, no --schema given)
+  dbdump restore -dt=postgres -un=postgres -pw=secret -db=analytics --data=data.dbdata
 `)
 }

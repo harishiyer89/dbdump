@@ -9,6 +9,7 @@ import (
 	"io"
 
 	"github.com/littlebitlabs/dbdump/internal/config"
+	"github.com/littlebitlabs/dbdump/internal/schema"
 )
 
 // Dumper connects to a target database and writes a full schema+data dump.
@@ -19,6 +20,34 @@ type Dumper interface {
 	// Dump writes the dependency-ordered schema (and, unless
 	// cfg.SchemaOnly, data) for cfg.Database to w.
 	Dump(ctx context.Context, w io.Writer, cfg *config.Config) error
+
+	// DumpPortableSchema writes cfg.Database's schema, converted to the
+	// engine-neutral IR (internal/schema), as JSON to w -- for
+	// --format=portable -so. No destination engine is named or needed:
+	// that's chosen later, at restore time, by whichever backend's
+	// ApplyPortableSchema renders this same IR into its own DDL.
+	DumpPortableSchema(ctx context.Context, w io.Writer, cfg *config.Config) error
+
+	// DumpPortableData writes cfg.Database's data (every hasData()-
+	// eligible table) in the engine-neutral binary row format
+	// (internal/portable) to w -- for --format=portable -do. Also
+	// destination-agnostic; a decoded value doesn't need to know its
+	// eventual destination to be represented losslessly.
+	DumpPortableData(ctx context.Context, w io.Writer, cfg *config.Config) error
+
+	// ApplyPortableSchema renders db (deserialized from a
+	// --format=portable schema file) into this backend's own DDL and
+	// applies it via Exec, for `dbdump restore`. This is the
+	// destination-specific half of the pair above -- whichever backend
+	// -dt selects at restore time.
+	ApplyPortableSchema(ctx context.Context, cfg *config.Config, db *schema.Database) error
+
+	// LoadPortableData reads the engine-neutral binary row format from r
+	// and bulk-loads it via this backend's own fast native insert API
+	// (pgx.CopyFrom / clickhouse-go batch.Append -- not SQL text), for
+	// `dbdump restore`. This is what keeps --format=portable close to
+	// --format=native speed despite being cross-engine.
+	LoadPortableData(ctx context.Context, cfg *config.Config, r io.Reader) error
 
 	// ListDatabases returns the names of every database visible on the
 	// connected server, for --list-databases.

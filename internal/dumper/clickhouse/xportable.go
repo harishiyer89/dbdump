@@ -1,0 +1,438 @@
+// Cross-engine, engine-neutral dump/restore (--format=portable). See
+// internal/schema and internal/portable's package docs for the overall
+// design: the dump side never names a destination engine at all
+// (ToSchema/DumpPortableData), and the destination-specific work
+// (ApplyPortableSchema/LoadPortableData) only happens at restore time,
+// driven by whichever backend `-dt` selects there.
+package clickhouse
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"reflect"
+	"sort"
+	"strings"
+
+	"github.com/shopspring/decimal"
+
+	"github.com/littlebitlabs/dbdump/internal/config"
+	"github.com/littlebitlabs/dbdump/internal/portable"
+	"github.com/littlebitlabs/dbdump/internal/schema"
+)
+
+// chColumn is one column's introspected shape, queried separately from
+// entity's own create_table_query text since that text is ClickHouse
+// DDL syntax and the portable path needs to rebuild the column list
+// generically against the neutral IR instead.
+type chColumn struct {
+	Name        string
+	Type        string
+	DefaultExpr string
+	IsOrderKey  bool
+}
+
+func introspectColumnsPortable(ctx context.Context, d *Dumper, database string) (map[string][]chColumn, error) {
+	rows, err := d.conn.Query(ctx, `
+		SELECT table, name, type, default_expression, is_in_primary_key
+		FROM system.columns
+		WHERE database = $1
+		ORDER BY table, position`, database)
+	if err != nil {
+		return nil, fmt.Errorf("query system.columns: %w", err)
+	}
+	defer rows.Close()
+
+	result := map[string][]chColumn{}
+	for rows.Next() {
+		var table string
+		var c chColumn
+		var isKey uint8
+		if err := rows.Scan(&table, &c.Name, &c.Type, &c.DefaultExpr, &isKey); err != nil {
+			return nil, fmt.Errorf("scan system.columns row: %w", err)
+		}
+		c.IsOrderKey = isKey != 0
+		result[table] = append(result[table], c)
+	}
+	return result, rows.Err()
+}
+
+// portableTables introspects cfg.Database and returns the hasData()
+// tables to include (schema and data both use the same filtered list,
+// so this is shared): Views have no storage, MaterializedViews have no
+// clean neutral equivalent for a live insert trigger writing into a
+// separate table, and Distributed/Dictionary/streaming engines source
+// data elsewhere -- hasData() already encodes exactly this distinction.
+func portableTables(ctx context.Context, d *Dumper, cfg *config.Config) ([]*entity, error) {
+	entities, err := introspect(ctx, d.conn, cfg.Database)
+	if err != nil {
+		return nil, fmt.Errorf("clickhouse: introspect database %q: %w", cfg.Database, err)
+	}
+	var tables []*entity
+	for _, e := range entities {
+		if e.isInternal() {
+			continue
+		}
+		if !e.hasData() {
+			if e.Engine == "MaterializedView" || e.Engine == "View" {
+				fmt.Fprintf(os.Stderr, "warning: %s.%s (%s) has no portable equivalent, not included -- its data doesn't live here to begin with (view) or already transfers via its own target table (materialized view)\n", e.Database, e.Name, e.Engine)
+			}
+			continue
+		}
+		tables = append(tables, e)
+	}
+	sort.Slice(tables, func(i, j int) bool { return tables[i].Name < tables[j].Name }) // no real inter-table dependencies exist among plain ClickHouse tables (no FKs)
+	return tables, nil
+}
+
+// ToSchema converts tables/cols (as already introspected) into the
+// neutral IR.
+func toSchemaTables(tables []*entity, columnsByTable map[string][]chColumn) []schema.Table {
+	out := make([]schema.Table, 0, len(tables))
+	for _, e := range tables {
+		var cols []schema.Column
+		var orderKey []string
+		for _, c := range columnsByTable[e.Name] {
+			t, nullable, ok := schema.ParseCHType(c.Type)
+			if !ok {
+				fmt.Fprintf(os.Stderr, "warning: %s.%s: column %q has type %q with no recognized neutral equivalent, mapped to string\n", e.Database, e.Name, c.Name, c.Type)
+				t, nullable = schema.Type{Kind: schema.KindString}, true
+			}
+			col := schema.Column{Name: c.Name, Type: t, Nullable: nullable}
+			if c.DefaultExpr != "" {
+				col.Default = &schema.Expr{SourceDialect: string(config.ClickHouse), Text: c.DefaultExpr}
+			}
+			cols = append(cols, col)
+			if c.IsOrderKey {
+				orderKey = append(orderKey, c.Name)
+			}
+		}
+		out = append(out, schema.Table{Name: e.Name, Columns: cols, OrderKey: orderKey})
+	}
+	return out
+}
+
+// DumpPortableSchema writes cfg.Database's schema as engine-neutral JSON.
+func (d *Dumper) DumpPortableSchema(ctx context.Context, w io.Writer, cfg *config.Config) error {
+	if d.conn == nil {
+		return fmt.Errorf("clickhouse: not connected")
+	}
+	tables, err := portableTables(ctx, d, cfg)
+	if err != nil {
+		return err
+	}
+	columnsByTable, err := introspectColumnsPortable(ctx, d, cfg.Database)
+	if err != nil {
+		return fmt.Errorf("clickhouse: introspect columns: %w", err)
+	}
+
+	db := schema.Database{Name: cfg.Database, Tables: toSchemaTables(tables, columnsByTable)}
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(db)
+}
+
+// DumpPortableData writes cfg.Database's data in the neutral binary row
+// format.
+func (d *Dumper) DumpPortableData(ctx context.Context, w io.Writer, cfg *config.Config) error {
+	if d.conn == nil {
+		return fmt.Errorf("clickhouse: not connected")
+	}
+	tables, err := portableTables(ctx, d, cfg)
+	if err != nil {
+		return err
+	}
+	columnsByTable, err := introspectColumnsPortable(ctx, d, cfg.Database)
+	if err != nil {
+		return fmt.Errorf("clickhouse: introspect columns: %w", err)
+	}
+	schemaTables := toSchemaTables(tables, columnsByTable)
+
+	pw := portable.NewWriter(w)
+	for i, e := range tables {
+		cols := schemaTables[i].Columns
+		if err := pw.WriteTable(e.Name, cols); err != nil {
+			return fmt.Errorf("clickhouse: write table header for %s: %w", e.Name, err)
+		}
+		rowCount, err := streamTableRows(ctx, d, pw, e, cols)
+		if err != nil {
+			return fmt.Errorf("clickhouse: stream data for %s: %w", e.Name, err)
+		}
+		if err := pw.EndTable(); err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "  %s.%s: %d row(s)\n", e.Database, e.Name, rowCount)
+	}
+	return pw.Close()
+}
+
+func streamTableRows(ctx context.Context, d *Dumper, pw *portable.Writer, e *entity, cols []schema.Column) (int, error) {
+	query := fmt.Sprintf("SELECT * FROM %s.%s", quoteIdent(e.Database), quoteIdent(e.Name))
+	rows, err := d.conn.Query(ctx, query)
+	if err != nil {
+		return 0, fmt.Errorf("select data: %w", err)
+	}
+	defer rows.Close()
+
+	columnTypes := rows.ColumnTypes()
+	scanTypes := make([]reflect.Type, len(columnTypes))
+	for i, ct := range columnTypes {
+		scanTypes[i] = ct.ScanType()
+	}
+
+	rowCount := 0
+	for rows.Next() {
+		dest := make([]any, len(scanTypes))
+		for i, t := range scanTypes {
+			dest[i] = reflect.New(t).Interface()
+		}
+		if err := rows.Scan(dest...); err != nil {
+			return rowCount, fmt.Errorf("scan row %d: %w", rowCount+1, err)
+		}
+		vals := make([]any, len(dest))
+		for i, dv := range dest {
+			vals[i] = reflect.ValueOf(dv).Elem().Interface()
+		}
+		if err := pw.WriteRow(cols, vals); err != nil {
+			return rowCount, err
+		}
+		rowCount++
+	}
+	return rowCount, rows.Err()
+}
+
+// ApplyPortableSchema renders db into ClickHouse DDL and applies it.
+func (d *Dumper) ApplyPortableSchema(ctx context.Context, cfg *config.Config, db *schema.Database) error {
+	if err := d.Exec(ctx, fmt.Sprintf("CREATE DATABASE IF NOT EXISTS %s", quoteIdent(db.Name))); err != nil {
+		return fmt.Errorf("clickhouse: create database %q: %w", db.Name, err)
+	}
+	for _, t := range db.Tables {
+		stmt := renderCreateTable(db.Name, t)
+		if err := d.Exec(ctx, stmt); err != nil {
+			return fmt.Errorf("clickhouse: create table %s.%s: %w", db.Name, t.Name, err)
+		}
+	}
+	return nil
+}
+
+func renderCreateTable(database string, t schema.Table) string {
+	nullable := make(map[string]bool, len(t.Columns))
+	var lines []string
+	for _, c := range t.Columns {
+		nullable[c.Name] = c.Nullable
+		chType := c.Type.RenderCH()
+		if c.Nullable {
+			chType = "Nullable(" + chType + ")"
+		}
+		line := quoteIdent(c.Name) + " " + chType
+		if c.Default != nil {
+			if text, ok := schema.RenderDefault(c.Default); ok {
+				line += " DEFAULT " + text
+			} else {
+				fmt.Fprintf(os.Stderr, "warning: %s.%s: column %q's DEFAULT %q has no portable equivalent, dropped\n", database, t.Name, c.Name, c.Default.Text)
+			}
+		}
+		lines = append(lines, "    "+line)
+	}
+
+	orderBy := t.OrderKey
+	if len(orderBy) == 0 && len(t.Columns) > 0 {
+		orderBy = []string{t.Columns[0].Name} // MergeTree requires an ORDER BY; the first column is a reasonable universal fallback
+	}
+	orderByQuoted := make([]string, len(orderBy))
+	orderByHasNullable := false
+	for i, c := range orderBy {
+		orderByQuoted[i] = quoteIdent(c)
+		if nullable[c] {
+			orderByHasNullable = true
+		}
+	}
+
+	stmt := fmt.Sprintf("CREATE TABLE %s.%s (\n%s\n) ENGINE = MergeTree ORDER BY (%s)",
+		quoteIdent(database), quoteIdent(t.Name), strings.Join(lines, ",\n"), strings.Join(orderByQuoted, ", "))
+	if orderByHasNullable {
+		// A source column that's part of the ORDER BY can end up Nullable
+		// here even though it wasn't on the source engine -- e.g. a
+		// dropped DEFAULT (see the warning above) forces Nullable on this
+		// same column. ClickHouse rejects a Nullable sorting key unless
+		// this setting is on; there's no lossy alternative that doesn't
+		// either reintroduce a fake default or reject legitimate NULLs.
+		stmt += " SETTINGS allow_nullable_key = 1"
+	}
+	return stmt
+}
+
+// LoadPortableData reads the neutral binary row format and bulk-loads it
+// via clickhouse-go's native-protocol batch insert (not SQL text).
+func (d *Dumper) LoadPortableData(ctx context.Context, cfg *config.Config, r io.Reader) error {
+	if d.conn == nil {
+		return fmt.Errorf("clickhouse: not connected")
+	}
+	pr := portable.NewReader(r)
+	for {
+		name, cols, ok, err := pr.NextTable()
+		if err != nil {
+			return fmt.Errorf("clickhouse: read table header: %w", err)
+		}
+		if !ok {
+			return nil
+		}
+
+		colNames := make([]string, len(cols))
+		for i, c := range cols {
+			colNames[i] = quoteIdent(c.Name)
+		}
+		insertQuery := fmt.Sprintf("INSERT INTO %s.%s (%s)", quoteIdent(cfg.Database), quoteIdent(name), strings.Join(colNames, ", "))
+
+		batch, err := d.conn.PrepareBatch(ctx, insertQuery)
+		if err != nil {
+			return fmt.Errorf("clickhouse: prepare batch for %s: %w", name, err)
+		}
+
+		// batch.Append buffers every row in memory until Send -- fine for
+		// a small table, but one uninterrupted batch for a 100M+ row
+		// table (e.g. an analytics table) exhausts memory and gets
+		// OOM-killed. Flush and start a fresh batch every chBatchFlushSize
+		// rows; pgx's CopyFrom on the Postgres side streams row-by-row
+		// instead and doesn't have this problem.
+		const chBatchFlushSize = 100_000
+		rowCount := 0
+		sinceFlush := 0
+		for {
+			values, ok, err := pr.NextRow(cols)
+			if err != nil {
+				_ = batch.Abort()
+				return fmt.Errorf("clickhouse: read row for %s: %w", name, err)
+			}
+			if !ok {
+				break
+			}
+			converted := make([]any, len(values))
+			for i, v := range values {
+				converted[i], err = chGoValue(v, cols[i].Type)
+				if err != nil {
+					_ = batch.Abort()
+					return fmt.Errorf("clickhouse: convert value for %s.%s: %w", name, cols[i].Name, err)
+				}
+			}
+			if err := batch.Append(converted...); err != nil {
+				_ = batch.Abort()
+				return fmt.Errorf("clickhouse: append row to %s: %w", name, err)
+			}
+			rowCount++
+			sinceFlush++
+			if sinceFlush >= chBatchFlushSize {
+				if err := batch.Send(); err != nil {
+					return fmt.Errorf("clickhouse: send batch for %s: %w", name, err)
+				}
+				batch, err = d.conn.PrepareBatch(ctx, insertQuery)
+				if err != nil {
+					return fmt.Errorf("clickhouse: prepare batch for %s: %w", name, err)
+				}
+				sinceFlush = 0
+			}
+		}
+		if err := batch.Send(); err != nil {
+			return fmt.Errorf("clickhouse: send batch for %s: %w", name, err)
+		}
+		fmt.Fprintf(os.Stderr, "  %s.%s: %d row(s)\n", cfg.Database, name, rowCount)
+	}
+}
+
+// chGoValue converts a portable-decoded canonical value (see
+// internal/portable's doc) into the concrete Go type clickhouse-go's
+// batch.Append expects for the given neutral type.
+func chGoValue(v any, t schema.Type) (any, error) {
+	if v == nil {
+		return nil, nil
+	}
+	switch t.Kind {
+	case schema.KindInt:
+		n := v.(int64)
+		switch {
+		case t.Width <= 8:
+			return int8(n), nil
+		case t.Width <= 16:
+			return int16(n), nil
+		case t.Width <= 32:
+			return int32(n), nil
+		default:
+			return n, nil
+		}
+	case schema.KindUint:
+		n := v.(uint64)
+		switch {
+		case t.Width <= 8:
+			return uint8(n), nil
+		case t.Width <= 16:
+			return uint16(n), nil
+		case t.Width <= 32:
+			return uint32(n), nil
+		default:
+			return n, nil
+		}
+	case schema.KindFloat:
+		f := v.(float64)
+		if t.Width <= 32 {
+			return float32(f), nil
+		}
+		return f, nil
+	case schema.KindDecimal:
+		s := v.(string)
+		dec, err := decimal.NewFromString(s)
+		if err != nil {
+			return nil, err
+		}
+		return dec, nil
+	case schema.KindArray:
+		return chGoArray(v, t)
+	default:
+		// String/Bytes/UUID/INet/JSON/Bool/Date/DateTime all already
+		// decode to the exact Go type clickhouse-go expects (string,
+		// bool, time.Time).
+		return v, nil
+	}
+}
+
+func chGoArray(v any, t schema.Type) (any, error) {
+	elems := v.([]any)
+	elemType := schema.Type{Kind: schema.KindString}
+	if t.Elem != nil {
+		elemType = *t.Elem
+	}
+	switch elemType.Kind {
+	case schema.KindString, schema.KindBytes, schema.KindUUID, schema.KindINet, schema.KindJSON:
+		out := make([]string, len(elems))
+		for i, e := range elems {
+			cv, err := chGoValue(e, elemType)
+			if err != nil {
+				return nil, err
+			}
+			out[i], _ = cv.(string)
+		}
+		return out, nil
+	default:
+		// Generic fallback for other element types: build a concrete
+		// slice via reflection so clickhouse-go sees []T, not []any.
+		converted := make([]any, len(elems))
+		var sample any
+		for i, e := range elems {
+			cv, err := chGoValue(e, elemType)
+			if err != nil {
+				return nil, err
+			}
+			converted[i] = cv
+			sample = cv
+		}
+		if sample == nil {
+			return []string{}, nil
+		}
+		out := reflect.MakeSlice(reflect.SliceOf(reflect.TypeOf(sample)), len(converted), len(converted))
+		for i, cv := range converted {
+			out.Index(i).Set(reflect.ValueOf(cv))
+		}
+		return out.Interface(), nil
+	}
+}

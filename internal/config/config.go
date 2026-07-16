@@ -37,8 +37,9 @@ const (
 type Format string
 
 const (
-	FormatSQL    Format = "sql"    // portable INSERT statements
-	FormatNative Format = "native" // ClickHouse's own wire format; fastest, ClickHouse-only
+	FormatSQL      Format = "sql"      // portable INSERT statements
+	FormatNative   Format = "native"   // ClickHouse's own wire format; fastest, ClickHouse-only
+	FormatPortable Format = "portable" // engine-neutral IR + binary rows; the only format `dbdump restore` can render into a *different* engine than it was dumped from
 )
 
 const defaultHTTPPort = 8123
@@ -131,7 +132,7 @@ func Parse(args []string) (*Config, error) {
 	fs.BoolVar(&dataOnly2, "do", false, "Alias for --data-only")
 
 	var format, format2 string
-	fs.StringVar(&format, "format", string(FormatSQL), "Data format: sql (portable INSERT statements) or native (ClickHouse's own wire format, fastest but ClickHouse-only; requires --data-only, paired with a separate --schema-only SQL dump)")
+	fs.StringVar(&format, "format", string(FormatSQL), "Data format: sql (portable INSERT statements) | native (the source engine's own binary wire format, fastest but same-engine only; requires --data-only) | portable (engine-neutral IR + binary rows; the only format restorable into a *different* engine than it was dumped from; requires --schema-only or --data-only)")
 	fs.StringVar(&format2, "fmt", "", "Alias for --format")
 
 	var splitInsertSize, splitInsertSize2 int
@@ -237,8 +238,10 @@ func Parse(args []string) (*Config, error) {
 		cfg.Format = FormatSQL
 	case "native":
 		cfg.Format = FormatNative
+	case "portable":
+		cfg.Format = FormatPortable
 	default:
-		return nil, fmt.Errorf("invalid --format value %q: must be sql or native", formatRaw)
+		return nil, fmt.Errorf("invalid --format value %q: must be sql, native, or portable", formatRaw)
 	}
 
 	dcRaw := firstNonEmpty(dataCompact2, dataCompact)
@@ -310,6 +313,10 @@ func (c *Config) applyDefaultsAndValidate() error {
 		return fmt.Errorf("--format=native doesn't support --compress=gzip (its output is always one .zip archive holding every table; use --compress=zip to compress the entries inside it, or none to store them uncompressed)")
 	}
 
+	if c.Format == FormatPortable && !c.SchemaOnly && !c.DataOnly {
+		return fmt.Errorf("--format=portable requires --schema-only or --data-only (schema and data are separate files in this format, same as --format=native)")
+	}
+
 	if c.Port == 0 {
 		c.Port = defaultPorts[c.DatabaseType]
 	}
@@ -333,6 +340,13 @@ func (c *Config) applyDefaultsAndValidate() error {
 			// entry per table; see cmd/dbdump's per-database naming for
 			// the multi-database case.
 			c.Output = fmt.Sprintf("dbdump_native_%s.zip", ts)
+		case c.Format == FormatPortable && c.SchemaOnly:
+			// JSON IR -- no destination engine is named anywhere in this
+			// file; see internal/schema.
+			c.Output = fmt.Sprintf("dbdump_portable_%s.dbschema", ts)
+		case c.Format == FormatPortable:
+			// Binary rows, paired with a .dbschema file; see internal/portable.
+			c.Output = fmt.Sprintf("dbdump_portable_%s.dbdata", ts)
 		case len(c.Databases) == 1:
 			c.Output = fmt.Sprintf("%s_%s.sql", c.Databases[0], ts)
 		case c.SplitDumpPerDatabase:
@@ -437,11 +451,15 @@ Dump behavior:
   --data-only, -do         Dump only INSERT statements, no CREATE/DROP (assumes schema
                            already exists at the destination)
   --format, -fmt           sql (portable INSERT statements, default; ClickHouse only for
-                           now) | native (the database's own binary wire format --
+                           now) | native (the source engine's own binary wire format --
                            ClickHouse's Native format or Postgres's binary COPY format --
-                           fastest but tied to that engine; requires --data-only, pair
-                           with a separate --schema-only dump; packs every table into one
-                           .zip archive instead of one .sql file -- see README)
+                           fastest but same-engine only; requires --data-only, pair with
+                           a separate --schema-only dump; packs every table into one .zip
+                           archive instead of one .sql file) | portable (engine-neutral
+                           IR + binary rows; requires --schema-only or --data-only; the
+                           only format dbdump restore can load into a different
+                           engine than it was dumped from, chosen at restore time via
+                           its own -dt -- see README)
   --add-drop-statement, -ads  Precede each CREATE with DROP ... IF EXISTS (default false:
                            CREATE fails loudly on a conflict instead of silently replacing it)
   --split-insert-size, -sis  Rows per multi-row INSERT statement; unset (or 0) means

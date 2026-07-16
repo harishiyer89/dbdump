@@ -73,6 +73,10 @@ func run(args []string) error {
 		fmt.Fprintf(os.Stderr, "--database=all resolved to %d database(s): %s\n", len(names), strings.Join(names, ", "))
 	}
 
+	if cfg.Format == config.FormatPortable {
+		return dumpPortable(ctx, d, cfg)
+	}
+
 	if cfg.Format == config.FormatNative {
 		return dumpNative(ctx, d, cfg)
 	}
@@ -129,6 +133,63 @@ func listDatabases(ctx context.Context, d dumper.Dumper) error {
 	for _, name := range names {
 		fmt.Println(name)
 	}
+	return nil
+}
+
+// dumpPortable writes each database in cfg.Databases as its own
+// engine-neutral file -- a JSON schema IR (--schema-only) or binary rows
+// (--data-only), never both combined, since they're different container
+// formats (see internal/schema and internal/portable). No destination
+// engine is named anywhere in the output; that's chosen later, at
+// restore time, via whichever -dt `dbdump restore` is given.
+func dumpPortable(ctx context.Context, d dumper.Dumper, cfg *config.Config) error {
+	overallStart := time.Now()
+	base := cfg.Output
+
+	for _, dbName := range cfg.Databases {
+		cfg.Database = dbName
+		path := base
+		if len(cfg.Databases) > 1 {
+			path = perDatabasePath(base, dbName)
+		}
+
+		wc, actualPath, err := openOutput(path, cfg.Compression)
+		if err != nil {
+			return fmt.Errorf("create output file for database %q: %w", dbName, err)
+		}
+		bw := bufio.NewWriter(wc)
+
+		fmt.Fprintf(os.Stderr, "dumping database %q (portable) -> %s...", dbName, actualPath)
+		dbStart := time.Now()
+
+		var dumpErr error
+		if cfg.SchemaOnly {
+			dumpErr = d.DumpPortableSchema(ctx, bw, cfg)
+		} else {
+			fmt.Fprintln(os.Stderr)
+			dumpErr = d.DumpPortableData(ctx, bw, cfg)
+		}
+
+		flushErr := bw.Flush()
+		closeErr := wc.Close()
+
+		if dumpErr != nil {
+			if cfg.SchemaOnly {
+				fmt.Fprintln(os.Stderr)
+			}
+			return fmt.Errorf("database %q: %w", dbName, dumpErr)
+		}
+		if flushErr != nil {
+			return fmt.Errorf("flush output file for database %q: %w", dbName, flushErr)
+		}
+		if closeErr != nil {
+			return fmt.Errorf("finalize output file for database %q: %w", dbName, closeErr)
+		}
+
+		fmt.Fprintf(os.Stderr, " done in %s\n", time.Since(dbStart).Round(time.Millisecond))
+	}
+
+	fmt.Fprintf(os.Stderr, "done in %s\n", time.Since(overallStart).Round(time.Millisecond))
 	return nil
 }
 

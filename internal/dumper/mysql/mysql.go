@@ -9,6 +9,7 @@ import (
 
 	"github.com/littlebitlabs/dbdump/internal/config"
 	"github.com/littlebitlabs/dbdump/internal/dumper"
+	"github.com/littlebitlabs/dbdump/internal/schema"
 )
 
 func init() {
@@ -24,6 +25,22 @@ func (d *Dumper) Connect(ctx context.Context, cfg *config.Config) error {
 }
 
 func (d *Dumper) Dump(ctx context.Context, w io.Writer, cfg *config.Config) error {
+	return fmt.Errorf("database type %q is not implemented yet", config.MySQL)
+}
+
+func (d *Dumper) DumpPortableSchema(ctx context.Context, w io.Writer, cfg *config.Config) error {
+	return fmt.Errorf("database type %q is not implemented yet", config.MySQL)
+}
+
+func (d *Dumper) DumpPortableData(ctx context.Context, w io.Writer, cfg *config.Config) error {
+	return fmt.Errorf("database type %q is not implemented yet", config.MySQL)
+}
+
+func (d *Dumper) ApplyPortableSchema(ctx context.Context, cfg *config.Config, db *schema.Database) error {
+	return fmt.Errorf("database type %q is not implemented yet", config.MySQL)
+}
+
+func (d *Dumper) LoadPortableData(ctx context.Context, cfg *config.Config, r io.Reader) error {
 	return fmt.Errorf("database type %q is not implemented yet", config.MySQL)
 }
 

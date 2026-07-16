@@ -1,0 +1,441 @@
+// Package portable is the neutral binary row format cross-engine dumps
+// use for data -- paired with internal/schema's IR for the DDL side. It
+// deliberately isn't either engine's own wire format (ClickHouse Native
+// or Postgres binary COPY): those are read-only-by-their-own-engine by
+// design, which is exactly what a dump meant to be restorable into
+// *either* engine can't depend on. What it is instead: a decode step
+// cheap enough that the values it produces go straight into the
+// destination's own bulk-insert API (pgx.CopyFrom / clickhouse-go
+// batch.Append) with no SQL text anywhere on the data path -- that's
+// what makes this close to native-format speed despite being neutral.
+//
+// Values are stored in a small set of canonical Go types per
+// schema.Kind (int64 for any integer width, float64 for any float
+// width, string for text/bytes/uuid/inet/json, bool, time.Time for
+// date/datetime, []any for arrays) -- not whatever concrete type the
+// source driver happened to scan. Each backend's LoadPortable converts
+// these canonical values into whatever concrete Go type its own
+// bulk-insert API needs for the actual destination column type (e.g. an
+// int64 becomes int16 for a column rendered as Postgres "smallint").
+package portable
+
+import (
+	"bufio"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"math"
+
+	"github.com/littlebitlabs/dbdump/internal/schema"
+)
+
+// Writer streams tables and their rows in the portable format.
+type Writer struct {
+	w io.Writer
+}
+
+func NewWriter(w io.Writer) *Writer { return &Writer{w: w} }
+
+// WriteTable starts a new table section: name, then its column types.
+// Call WriteRow for each row, then EndTable when done with this table's
+// rows. Call Close after the last table.
+func (w *Writer) WriteTable(name string, columns []schema.Column) error {
+	if err := writeByte(w.w, 1); err != nil {
+		return err
+	}
+	if err := writeString(w.w, name); err != nil {
+		return err
+	}
+	if err := writeVarint(w.w, uint64(len(columns))); err != nil {
+		return err
+	}
+	for _, c := range columns {
+		if err := writeColumn(w.w, c); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// WriteRow writes one row of values, in the same order as the columns
+// passed to WriteTable. A nil value encodes as SQL NULL.
+func (w *Writer) WriteRow(columns []schema.Column, values []any) error {
+	if len(values) != len(columns) {
+		return fmt.Errorf("portable: %d values for %d columns", len(values), len(columns))
+	}
+	if err := writeByte(w.w, 1); err != nil {
+		return err
+	}
+	for i, v := range values {
+		v = indirect(v)
+		if v == nil {
+			if err := writeByte(w.w, 0); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := writeByte(w.w, 1); err != nil {
+			return err
+		}
+		if err := encodeValue(w.w, columns[i].Type, v); err != nil {
+			return fmt.Errorf("portable: encode column %d (%s): %w", i, columns[i].Name, err)
+		}
+	}
+	return nil
+}
+
+// EndTable marks the end of the current table's rows.
+func (w *Writer) EndTable() error {
+	return writeByte(w.w, 0)
+}
+
+// Close marks the end of the whole stream (no more tables).
+func (w *Writer) Close() error {
+	return writeByte(w.w, 0)
+}
+
+// Reader reads back what Writer produced.
+type Reader struct {
+	r *bufio.Reader
+}
+
+func NewReader(r io.Reader) *Reader {
+	return &Reader{r: bufio.NewReaderSize(r, 1<<20)}
+}
+
+// NextTable returns the next table's name and column types, or ok=false
+// once every table has been read (end of stream).
+func (r *Reader) NextTable() (name string, columns []schema.Column, ok bool, err error) {
+	marker, err := r.r.ReadByte()
+	if err != nil {
+		return "", nil, false, err
+	}
+	if marker == 0 {
+		return "", nil, false, nil
+	}
+	name, err = readString(r.r)
+	if err != nil {
+		return "", nil, false, err
+	}
+	numCols, err := readVarint(r.r)
+	if err != nil {
+		return "", nil, false, err
+	}
+	columns = make([]schema.Column, numCols)
+	for i := range columns {
+		columns[i], err = readColumn(r.r)
+		if err != nil {
+			return "", nil, false, err
+		}
+	}
+	return name, columns, true, nil
+}
+
+// NextRow returns the current table's next row of values, or ok=false
+// once every row of the current table has been read.
+func (r *Reader) NextRow(columns []schema.Column) (values []any, ok bool, err error) {
+	marker, err := r.r.ReadByte()
+	if err != nil {
+		return nil, false, err
+	}
+	if marker == 0 {
+		return nil, false, nil
+	}
+	values = make([]any, len(columns))
+	for i, c := range columns {
+		nullFlag, err := r.r.ReadByte()
+		if err != nil {
+			return nil, false, err
+		}
+		if nullFlag == 0 {
+			continue
+		}
+		values[i], err = decodeValue(r.r, c.Type)
+		if err != nil {
+			return nil, false, fmt.Errorf("portable: decode column %d (%s): %w", i, c.Name, err)
+		}
+	}
+	return values, true, nil
+}
+
+// --- column-type framing ---
+
+func writeColumn(w io.Writer, c schema.Column) error {
+	if err := writeString(w, c.Name); err != nil {
+		return err
+	}
+	if err := writeString(w, string(c.Type.Kind)); err != nil {
+		return err
+	}
+	if err := writeVarint(w, uint64(c.Type.Width)); err != nil {
+		return err
+	}
+	if err := writeVarint(w, uint64(c.Type.Precision)); err != nil {
+		return err
+	}
+	if err := writeVarint(w, uint64(c.Type.Scale)); err != nil {
+		return err
+	}
+	hasElem := byte(0)
+	if c.Type.Elem != nil {
+		hasElem = 1
+	}
+	if err := writeByte(w, hasElem); err != nil {
+		return err
+	}
+	if hasElem == 1 {
+		elemCol := schema.Column{Type: *c.Type.Elem}
+		if err := writeColumn(w, elemCol); err != nil {
+			return err
+		}
+	}
+	nullable := byte(0)
+	if c.Nullable {
+		nullable = 1
+	}
+	return writeByte(w, nullable)
+}
+
+func readColumn(r *bufio.Reader) (schema.Column, error) {
+	name, err := readString(r)
+	if err != nil {
+		return schema.Column{}, err
+	}
+	kind, err := readString(r)
+	if err != nil {
+		return schema.Column{}, err
+	}
+	width, err := readVarint(r)
+	if err != nil {
+		return schema.Column{}, err
+	}
+	prec, err := readVarint(r)
+	if err != nil {
+		return schema.Column{}, err
+	}
+	scale, err := readVarint(r)
+	if err != nil {
+		return schema.Column{}, err
+	}
+	hasElem, err := r.ReadByte()
+	if err != nil {
+		return schema.Column{}, err
+	}
+	var elem *schema.Type
+	if hasElem == 1 {
+		elemCol, err := readColumn(r)
+		if err != nil {
+			return schema.Column{}, err
+		}
+		elem = &elemCol.Type
+	}
+	nullable, err := r.ReadByte()
+	if err != nil {
+		return schema.Column{}, err
+	}
+	return schema.Column{
+		Name: name,
+		Type: schema.Type{
+			Kind:      schema.Kind(kind),
+			Width:     int(width),
+			Precision: int(prec),
+			Scale:     int(scale),
+			Elem:      elem,
+		},
+		Nullable: nullable == 1,
+	}, nil
+}
+
+// --- primitives ---
+
+func writeByte(w io.Writer, b byte) error {
+	_, err := w.Write([]byte{b})
+	return err
+}
+
+func writeVarint(w io.Writer, v uint64) error {
+	var buf [binary.MaxVarintLen64]byte
+	n := binary.PutUvarint(buf[:], v)
+	_, err := w.Write(buf[:n])
+	return err
+}
+
+func readVarint(r *bufio.Reader) (uint64, error) {
+	return binary.ReadUvarint(r)
+}
+
+func writeString(w io.Writer, s string) error {
+	if err := writeVarint(w, uint64(len(s))); err != nil {
+		return err
+	}
+	_, err := io.WriteString(w, s)
+	return err
+}
+
+func readString(r *bufio.Reader) (string, error) {
+	n, err := readVarint(r)
+	if err != nil {
+		return "", err
+	}
+	buf := make([]byte, n)
+	if _, err := io.ReadFull(r, buf); err != nil {
+		return "", err
+	}
+	return string(buf), nil
+}
+
+func writeInt64(w io.Writer, v int64) error {
+	var buf [8]byte
+	binary.BigEndian.PutUint64(buf[:], uint64(v))
+	_, err := w.Write(buf[:])
+	return err
+}
+
+func readInt64(r *bufio.Reader) (int64, error) {
+	var buf [8]byte
+	if _, err := io.ReadFull(r, buf[:]); err != nil {
+		return 0, err
+	}
+	return int64(binary.BigEndian.Uint64(buf[:])), nil
+}
+
+// --- value encoding ---
+
+func encodeValue(w io.Writer, t schema.Type, v any) error {
+	switch t.Kind {
+	case schema.KindInt, schema.KindUint:
+		// Written as the raw 8-byte bit pattern either way -- toInt64's
+		// int64(rv.Uint()) cast on the encode side and decodeValue's
+		// uint64(n) cast below are exact inverses, so a uint64 above
+		// math.MaxInt64 (e.g. a 64-bit hash) round-trips losslessly
+		// despite the intermediate value being negative as an int64.
+		n, err := toInt64(v)
+		if err != nil {
+			return err
+		}
+		return writeInt64(w, n)
+
+	case schema.KindFloat:
+		f, err := toFloat64(v)
+		if err != nil {
+			return err
+		}
+		return writeInt64(w, int64(math.Float64bits(f)))
+
+	case schema.KindBool:
+		b, ok := v.(bool)
+		if !ok {
+			return fmt.Errorf("expected bool, got %T", v)
+		}
+		if b {
+			return writeByte(w, 1)
+		}
+		return writeByte(w, 0)
+
+	case schema.KindDate, schema.KindDateTime:
+		nanos, err := toUnixNano(v)
+		if err != nil {
+			return err
+		}
+		return writeInt64(w, nanos)
+
+	case schema.KindString, schema.KindBytes, schema.KindUUID, schema.KindINet, schema.KindJSON, schema.KindDecimal:
+		s, err := toStringValue(v)
+		if err != nil {
+			return err
+		}
+		return writeString(w, s)
+
+	case schema.KindArray:
+		return encodeArray(w, t, v)
+
+	default:
+		return fmt.Errorf("unhandled kind %q", t.Kind)
+	}
+}
+
+func decodeValue(r *bufio.Reader, t schema.Type) (any, error) {
+	switch t.Kind {
+	case schema.KindInt:
+		return readInt64(r)
+
+	case schema.KindUint:
+		// See encodeValue: reinterpret the same bit pattern as unsigned,
+		// since a plain int64 can't hold a uint64 above math.MaxInt64
+		// (e.g. a UInt64 hash column) without going negative.
+		n, err := readInt64(r)
+		if err != nil {
+			return nil, err
+		}
+		return uint64(n), nil
+
+	case schema.KindFloat:
+		bits, err := readInt64(r)
+		if err != nil {
+			return nil, err
+		}
+		return math.Float64frombits(uint64(bits)), nil
+
+	case schema.KindBool:
+		b, err := r.ReadByte()
+		if err != nil {
+			return nil, err
+		}
+		return b == 1, nil
+
+	case schema.KindDate, schema.KindDateTime:
+		nanos, err := readInt64(r)
+		if err != nil {
+			return nil, err
+		}
+		return unixNanoToTime(nanos), nil
+
+	case schema.KindString, schema.KindBytes, schema.KindUUID, schema.KindINet, schema.KindJSON, schema.KindDecimal:
+		return readString(r)
+
+	case schema.KindArray:
+		return decodeArray(r, t)
+
+	default:
+		return nil, fmt.Errorf("unhandled kind %q", t.Kind)
+	}
+}
+
+func encodeArray(w io.Writer, t schema.Type, v any) error {
+	elemType := schema.Type{Kind: schema.KindString}
+	if t.Elem != nil {
+		elemType = *t.Elem
+	}
+	elems, err := toAnySlice(v)
+	if err != nil {
+		return err
+	}
+	if err := writeVarint(w, uint64(len(elems))); err != nil {
+		return err
+	}
+	for _, e := range elems {
+		if err := encodeValue(w, elemType, e); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func decodeArray(r *bufio.Reader, t schema.Type) (any, error) {
+	elemType := schema.Type{Kind: schema.KindString}
+	if t.Elem != nil {
+		elemType = *t.Elem
+	}
+	n, err := readVarint(r)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]any, n)
+	for i := range out {
+		out[i], err = decodeValue(r, elemType)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
