@@ -31,20 +31,18 @@ short aliases.
 
 | Flag | Alias | Description |
 |---|---|---|
-| `--database` | `-db` | Name of the database to dump; comma-separated for multiple (`-db=a,b,c`), or `all` to dump every database on the server (required unless `--list-databases` is set) |
+| `--database` | `-db` | Name of the database to dump; comma-separated for multiple (`-db=a,b,c`), or `all` to dump every database on the server |
 | `--username` | `-un` | Username to connect with (required) |
 | `--password` | `-pw` | Password to connect with |
 | `--hostname` | `-hn` | Host/IP of the database server (default `localhost`) |
 | `--port-number` | `-pn` | Port to connect on (default `9000` for ClickHouse, `5432` for Postgres, `3306` for MySQL) |
 | `--http-port` | `-hport` | HTTP port for ClickHouse's `--format=native` raw data streaming (default `8123`); unused for Postgres, which streams over the same connection as everything else |
 | `--database-type` | `-dt` | `clickhouse` \| `postgres` \| `mysql` (default `clickhouse`) |
-| `--list-databases` | `-ld` | List databases available on the server and exit; no dump is taken, `--database` isn't required |
 | `--schema-only` | `-so` | Dump only `CREATE` statements, no data |
 | `--data-only` | `-do` | Dump only `INSERT`/native-format data, no `CREATE`/`DROP` (assumes schema already exists at the destination) -- mutually exclusive with `--schema-only` |
 | `--format` | `-fmt` | `sql` (portable `INSERT` statements, default; ClickHouse only for now -- see below) \| `native` (the database's own binary wire format -- ClickHouse's `Native` format or Postgres's binary `COPY` format -- fastest, but tied to that engine; requires `--data-only` -- see below) |
 | `--add-drop-statement` | `-ads` | Precede each `CREATE` with `DROP ... IF EXISTS` (default `false` -- see below) |
-| `--split-insert` | `-si` | Group row data into multi-row `INSERT` statements |
-| `--split-insert-size` | `-sis` | Rows per multi-row `INSERT` (default 100; passing this implies `--split-insert`) |
+| `--split-insert-size` | `-sis` | Rows per multi-row `INSERT` statement; unset (or `0`) means single-row `INSERT`s, any positive value groups that many rows per statement |
 | `--data-compact` | `-dc` | `true` = compact/machine-friendly single-line INSERTs, `false` = pretty/human-readable, one row per line (default `true`) |
 | `--dump-mv-data` | `-dmvd` | Dump an explicit data snapshot for materialized views (default `false` -- see below) |
 | `--split-dump-per-database` | `-sdpd` | With multiple `--database` values, one output file per database (default `true`); `false` combines them into one file |
@@ -61,15 +59,20 @@ before any of the flags above are even parsed:
 | `--help` | `-h` | Print full usage (grouped flags, the raw flag list, and examples) and exit. Also shown for a bare `dbdump` with no arguments. |
 | `--version` | `-v` | Print the build's version, commit, and build date, and exit |
 
+`dbdump` also has two subcommands, each with its own independent flag set
+(run either with no arguments for its full reference): `dbdump restore`
+(see [Fastest dumps](#fastest-dumps---formatnative-and-dbdump-restore)
+below) and `dbdump list-databases` (see below).
+
 ## Examples
 
 ```sh
 # List databases on a server before deciding what to dump
-dbdump -ld -un=default -pw=secret -hn=10.0.0.5
+dbdump list-databases -un=default -pw=secret -hn=10.0.0.5
 
 # Single database, split-insert batches of 200, pretty-printed, gzip-compressed
 dbdump -db=analytics -un=default -pw=secret -hn=10.0.0.5 -pn=9000 \
-  -si -sis=200 -dc=false -c=gzip -o=analytics_dump.sql
+  -sis=200 -dc=false -c=gzip -o=analytics_dump.sql
 
 # Multiple databases -> one file per database (default split behavior)
 dbdump -db=analytics,billing,logs -un=default -pw=secret
@@ -109,24 +112,31 @@ every database is written into a single combined file, one after another,
 separated by a comment divider.
 
 `-db=all` dumps every database on the server, resolved the same way as
-`--list-databases` (so `system`/`information_schema`/`default` are
+`dbdump list-databases` (so `system`/`information_schema`/`default` are
 excluded there too). Since the list isn't known until after connecting,
 `dbdump` prints what it resolved to before dumping anything. `all` can't
 be combined with other database names (`-db=all,analytics` is rejected).
 
-## `--list-databases`/`-ld`
+## `dbdump list-databases`
 
-Connects and prints every database on the server (one per line to stdout),
-then exits without dumping anything. `--database` is not required with
-this flag. Useful for discovering what's available before deciding what to
-pass to `-db`.
+A separate subcommand, not a flag on the main dump command -- run
+`dbdump list-databases` with no arguments for its own full flag reference
+(it takes the same connection flags: `--hostname`/`--port-number`/
+`--database-type`/`--username`/`--password`). Connects and prints every
+database on the server (one per line to stdout), then exits without
+dumping anything. Useful for discovering what's available before
+deciding what to pass to `-db`.
+
+```sh
+dbdump list-databases -un=default -pw=secret -hn=10.0.0.5
+```
 
 ClickHouse-managed databases that are never a meaningful dump target are
 always omitted: `system`, `information_schema`/`INFORMATION_SCHEMA`, and
 `default` (ClickHouse's own scratch database, created on every install).
 There's no flag to include them -- if you keep real tables in `default`,
-pass `-db=default` directly; it works fine as a dump target even though it
-doesn't show up in the `-ld` listing.
+pass `-db=default` directly to the main dump command; it works fine as a
+dump target even though it doesn't show up in the `list-databases` output.
 
 For Postgres, only `template0`/`template1` are excluded -- `postgres`
 itself is a real, connectable database on most servers, so (unlike

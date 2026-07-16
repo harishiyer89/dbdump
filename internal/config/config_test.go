@@ -91,26 +91,33 @@ func TestParse_SingleDatabaseBackwardCompatible(t *testing.T) {
 	}
 }
 
-func TestParse_ListDatabasesSkipsDatabaseRequirement(t *testing.T) {
-	cfg, err := Parse([]string{"-ld", "-un=default"})
-	if err != nil {
-		t.Fatalf("Parse should not require -db when -ld is set: %v", err)
-	}
-	if !cfg.ListDatabases {
-		t.Error("expected ListDatabases to be true")
-	}
-	if len(cfg.Databases) != 0 {
-		t.Errorf("expected no databases, got %v", cfg.Databases)
-	}
-	if cfg.Output != "" {
-		t.Errorf("expected no default output file for -ld, got %q", cfg.Output)
+func TestParse_DatabaseRequired(t *testing.T) {
+	_, err := Parse([]string{"-un=default"})
+	if err == nil {
+		t.Fatal("expected an error when -db is missing")
 	}
 }
 
-func TestParse_DatabaseStillRequiredWithoutListDatabases(t *testing.T) {
-	_, err := Parse([]string{"-un=default"})
-	if err == nil {
-		t.Fatal("expected an error when -db is missing and -ld is not set")
+func TestParse_SplitInsertSizeUnsetMeansSingleRowInserts(t *testing.T) {
+	cfg, err := Parse([]string{"-db=analytics", "-un=default"})
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if cfg.SplitInsert {
+		t.Error("expected SplitInsert to be false when -sis is not passed")
+	}
+}
+
+func TestParse_SplitInsertSizeEnablesBatching(t *testing.T) {
+	cfg, err := Parse([]string{"-db=analytics", "-un=default", "-sis=200"})
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if !cfg.SplitInsert {
+		t.Error("expected SplitInsert to be true when -sis is passed")
+	}
+	if cfg.SplitInsertSize != 200 {
+		t.Errorf("SplitInsertSize = %d, want 200", cfg.SplitInsertSize)
 	}
 }
 

@@ -38,6 +38,9 @@ func run(args []string) error {
 	if len(args) > 0 && args[0] == "restore" {
 		return runRestore(args[1:])
 	}
+	if len(args) > 0 && args[0] == "list-databases" {
+		return runListDatabases(args[1:])
+	}
 
 	cfg, err := config.Parse(args)
 	if err != nil {
@@ -57,10 +60,6 @@ func run(args []string) error {
 		return err
 	}
 	defer d.Close()
-
-	if cfg.ListDatabases {
-		return listDatabases(ctx, d)
-	}
 
 	if cfg.AllDatabases {
 		names, err := d.ListDatabases(ctx)

@@ -66,7 +66,7 @@ type Config struct {
 
 	SchemaOnly       bool
 	DataOnly         bool
-	SplitInsert      bool
+	SplitInsert      bool // true whenever SplitInsertSize > 0 (see Parse)
 	SplitInsertSize  int
 	DataCompact      bool
 	DumpMVData       bool
@@ -74,7 +74,6 @@ type Config struct {
 	FetchBatchSize   int
 	FetchRetries     int
 
-	ListDatabases        bool
 	SplitDumpPerDatabase bool
 
 	Output      string
@@ -94,10 +93,6 @@ func Parse(args []string) (*Config, error) {
 	var database, database2 string
 	fs.StringVar(&database, "database", "", "Name of the database to dump; comma-separated for multiple (e.g. -db=a,b,c), or \"all\" to dump every database on the server")
 	fs.StringVar(&database2, "db", "", "Alias for --database")
-
-	var listDatabases, listDatabases2 bool
-	fs.BoolVar(&listDatabases, "list-databases", false, "List databases available on the server and exit (no dump is taken)")
-	fs.BoolVar(&listDatabases2, "ld", false, "Alias for --list-databases")
 
 	var splitDumpPerDatabase, splitDumpPerDatabase2 bool
 	fs.BoolVar(&splitDumpPerDatabase, "split-dump-per-database", true, "With multiple databases, write one output file per database (default) instead of one combined file")
@@ -139,12 +134,8 @@ func Parse(args []string) (*Config, error) {
 	fs.StringVar(&format, "format", string(FormatSQL), "Data format: sql (portable INSERT statements) or native (ClickHouse's own wire format, fastest but ClickHouse-only; requires --data-only, paired with a separate --schema-only SQL dump)")
 	fs.StringVar(&format2, "fmt", "", "Alias for --format")
 
-	var splitInsert, splitInsert2 bool
-	fs.BoolVar(&splitInsert, "split-insert", false, "Group row data into multi-row INSERT statements")
-	fs.BoolVar(&splitInsert2, "si", false, "Alias for --split-insert")
-
 	var splitInsertSize, splitInsertSize2 int
-	fs.IntVar(&splitInsertSize, "split-insert-size", 0, "Rows per multi-row INSERT statement when --split-insert is set (default 100)")
+	fs.IntVar(&splitInsertSize, "split-insert-size", 0, "Rows per multi-row INSERT statement; unset (or 0) means single-row INSERTs, any positive value groups that many rows per statement")
 	fs.IntVar(&splitInsertSize2, "sis", 0, "Alias for --split-insert-size")
 
 	var dataCompact, dataCompact2 string
@@ -207,8 +198,6 @@ func Parse(args []string) (*Config, error) {
 	cfg.DatabaseType = DatabaseType(strings.ToLower(firstNonEmpty(dbType2, dbType)))
 	cfg.SchemaOnly = schemaOnly || schemaOnly2
 	cfg.DataOnly = dataOnly || dataOnly2
-	cfg.SplitInsert = splitInsert || splitInsert2
-	cfg.ListDatabases = listDatabases || listDatabases2
 	cfg.Output = firstNonEmpty(output2, output)
 
 	// split-dump-per-database defaults to true, so unlike the other bool
@@ -261,7 +250,8 @@ func Parse(args []string) (*Config, error) {
 
 	cfg.SplitInsertSize = firstNonZeroInt(splitInsertSize2, splitInsertSize)
 	if cfg.SplitInsertSize != 0 {
-		// Specifying a size implies the user wants split-insert behavior.
+		// A positive size is the only way to opt into multi-row batching --
+		// there's no separate on/off flag for it.
 		cfg.SplitInsert = true
 	} else {
 		cfg.SplitInsertSize = 100
@@ -305,7 +295,7 @@ func (c *Config) applyDefaultsAndValidate() error {
 		return fmt.Errorf("--username (or -un) is required")
 	}
 
-	if !c.ListDatabases && !c.AllDatabases && len(c.Databases) == 0 {
+	if !c.AllDatabases && len(c.Databases) == 0 {
 		return fmt.Errorf("--database (or -db) is required")
 	}
 
@@ -335,7 +325,7 @@ func (c *Config) applyDefaultsAndValidate() error {
 		return fmt.Errorf("--fetch-retries must not be negative, got %d", c.FetchRetries)
 	}
 
-	if c.Output == "" && !c.ListDatabases {
+	if c.Output == "" {
 		ts := time.Now().Format("20060102_150405")
 		switch {
 		case c.Format == FormatNative:
@@ -419,28 +409,28 @@ func printUsage(fs *flag.FlagSet) {
 Usage:
   dbdump -db=<database> -un=<username> -pw=<password> [options]
   dbdump restore -un=<username> -pw=<password> [--schema=schema.sql] [--data=dump.zip]
+  dbdump list-databases -un=<username> -pw=<password> [options]
 
 Long-form flags take two dashes (--database); short aliases take one (-db).
 Both -flag and --flag work for any flag -- this is just the documented style.
 
-"restore" is a separate subcommand for loading a schema.sql and/or a
---format=native .zip archive (produced by this same tool) back into a
-database -- see the last two Examples below, or run "dbdump restore"
-with no arguments for its own full flag reference.
+"restore" and "list-databases" are separate subcommands. "restore" loads
+a schema.sql and/or a --format=native .zip archive (produced by this same
+tool) back into a database -- see the last two Examples below, or run
+"dbdump restore" with no arguments for its own full flag reference.
+"list-databases" connects and prints every database on the server, one
+per line, then exits without dumping anything -- run "dbdump
+list-databases" with no arguments for its own full flag reference.
 
 Connection:
   --database, -db          Name of the database to dump; comma-separated for multiple
-                           (e.g. -db=a,b,c), or "all" to dump every database on the
-                           server (required unless --list-databases is set)
+                           (e.g. -db=a,b,c), or "all" to dump every database on the server
   --username, -un          Username to connect with (required)
   --password, -pw          Password to connect with
   --hostname, -hn          Host/IP of the database server (default "localhost")
   --port-number, -pn       Port to connect on (default depends on --database-type)
   --http-port, -hport      HTTP port for --format=native's raw data streaming (default 8123)
   --database-type, -dt     clickhouse | postgres | mysql (default "clickhouse")
-  --list-databases, -ld    List databases available on the server and exit (no dump is taken;
-                           --database is not required with this flag; system/information_schema/
-                           default are always omitted)
 
 Dump behavior:
   --schema-only, -so       Dump only CREATE statements, no data
@@ -454,8 +444,9 @@ Dump behavior:
                            .zip archive instead of one .sql file -- see README)
   --add-drop-statement, -ads  Precede each CREATE with DROP ... IF EXISTS (default false:
                            CREATE fails loudly on a conflict instead of silently replacing it)
-  --split-insert, -si      Group row data into multi-row INSERT statements
-  --split-insert-size, -sis  Rows per multi-row INSERT (default 100, implies --split-insert)
+  --split-insert-size, -sis  Rows per multi-row INSERT statement; unset (or 0) means
+                           single-row INSERTs, any positive value groups that many rows
+                           per statement
   --data-compact, -dc      true=compact/machine-friendly, false=pretty/human-readable (default true)
   --dump-mv-data, -dmvd    Dump an explicit data snapshot for materialized views (default false;
                            see README for why the default skips this)
@@ -478,7 +469,7 @@ All flags:
 	fmt.Fprintf(os.Stderr, `
 Examples:
   # List databases on a server before deciding what to dump
-  dbdump -ld -un=default -pw=secret -hn=10.0.0.5
+  dbdump list-databases -un=default -pw=secret -hn=10.0.0.5
 
   # Dump a single ClickHouse database
   dbdump -db=analytics -un=default -pw=secret -hn=10.0.0.5 -pn=9000
@@ -492,7 +483,7 @@ Examples:
   dbdump -db=analytics -un=default -pw=secret -do -o=data.sql
 
   # Pretty-printed data in multi-row INSERTs of 200 rows each
-  dbdump -db=analytics -un=default -pw=secret -si -sis=200 -dc=false
+  dbdump -db=analytics -un=default -pw=secret -sis=200 -dc=false
 
   # Multiple databases, one gzip-compressed file per database (default split behavior)
   dbdump -db=analytics,billing,logs -un=default -pw=secret -c=gzip
