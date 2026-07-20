@@ -12,5 +12,5 @@ var (
 )
 
 func versionString() string {
-	return fmt.Sprintf("dbdump %s (commit %s, built %s)", version, commit, date)
+	return fmt.Sprintf("dbdr %s (commit %s, built %s)", version, commit, date)
 }

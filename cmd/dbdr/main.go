@@ -1,4 +1,4 @@
-// Command dbdump connects to a database, introspects its schema, and
+// Command dbdr connects to a database, introspects its schema, and
 // writes a dependency-ordered .sql dump (schema + optionally data).
 package main
 
@@ -25,7 +25,7 @@ func main() {
 		if errors.Is(err, flag.ErrHelp) {
 			os.Exit(0)
 		}
-		fmt.Fprintf(os.Stderr, "dbdump: %v\n", err)
+		fmt.Fprintf(os.Stderr, "dbdr: %v\n", err)
 		os.Exit(1)
 	}
 }
@@ -81,11 +81,11 @@ func run(args []string) error {
 		return dumpNative(ctx, d, cfg)
 	}
 
-	// A single database, or multiple databases explicitly combined into
-	// one file, both just mean "everything in one output file" -- the
-	// loop is a no-op wrapper for the single-database case, which keeps
-	// its exact original (non-suffixed) output naming.
-	if len(cfg.Databases) == 1 || !cfg.SplitDumpPerDatabase {
+	// A single database means "everything in one output file" -- the
+	// loop is a no-op wrapper for this case, which keeps its exact
+	// original (non-suffixed) output naming. Multiple databases always
+	// split one file per database.
+	if len(cfg.Databases) == 1 {
 		return dumpCombined(ctx, d, cfg)
 	}
 	return dumpSplit(ctx, d, cfg)
@@ -141,7 +141,7 @@ func listDatabases(ctx context.Context, d dumper.Dumper) error {
 // rows (--data-only), never both combined, since they're different
 // container formats (see internal/schema and internal/portable). No
 // destination engine is named anywhere in the output; that's chosen
-// later, at restore time, via whichever -dt `dbdump restore` is given.
+// later, at restore time, via whichever -dt `dbdr restore` is given.
 func dumpPortable(ctx context.Context, d dumper.Dumper, cfg *config.Config) error {
 	if cfg.SchemaOnly {
 		return dumpPortableSchema(ctx, d, cfg)
@@ -227,8 +227,8 @@ func dumpPortableData(ctx context.Context, d dumper.Dumper, cfg *config.Config) 
 	return nil
 }
 
-// dumpCombined writes every database in cfg.Databases into a single output
-// file, one after another.
+// dumpCombined writes cfg.Databases' single database into one output file.
+// Multiple databases always go through dumpSplit instead -- see run().
 func dumpCombined(ctx context.Context, d dumper.Dumper, cfg *config.Config) error {
 	wc, actualPath, err := openOutput(cfg.Output, cfg.Compression)
 	if err != nil {
@@ -236,29 +236,12 @@ func dumpCombined(ctx context.Context, d dumper.Dumper, cfg *config.Config) erro
 	}
 	bw := bufio.NewWriter(wc)
 
-	overallStart := time.Now()
-	single := len(cfg.Databases) == 1
-	if single {
-		fmt.Fprintf(os.Stderr, "dumping database %q -> %s...", cfg.Databases[0], actualPath)
-	} else {
-		fmt.Fprintf(os.Stderr, "dumping databases %s -> %s...\n", strings.Join(cfg.Databases, ", "), actualPath)
-	}
-
-	var dumpErr error
-	for i, dbName := range cfg.Databases {
-		if i > 0 {
-			fmt.Fprintf(bw, "\n\n-- ================================================================\n\n")
-		}
-		if !single {
-			fmt.Fprintf(os.Stderr, "dumping %s...", dbName)
-		}
-		dbStart := time.Now()
-		cfg.Database = dbName
-		if dumpErr = d.Dump(ctx, bw, cfg); dumpErr != nil {
-			fmt.Fprintln(os.Stderr)
-			break
-		}
-		fmt.Fprintf(os.Stderr, " done in %s\n", time.Since(dbStart).Round(time.Millisecond))
+	fmt.Fprintf(os.Stderr, "dumping database %q -> %s...", cfg.Databases[0], actualPath)
+	dbStart := time.Now()
+	cfg.Database = cfg.Databases[0]
+	dumpErr := d.Dump(ctx, bw, cfg)
+	if dumpErr != nil {
+		fmt.Fprintln(os.Stderr)
 	}
 
 	flushErr := bw.Flush()
@@ -274,9 +257,7 @@ func dumpCombined(ctx context.Context, d dumper.Dumper, cfg *config.Config) erro
 		return fmt.Errorf("finalize output file: %w", closeErr)
 	}
 
-	if !single {
-		fmt.Fprintf(os.Stderr, "done in %s -> %s\n", time.Since(overallStart).Round(time.Millisecond), actualPath)
-	}
+	fmt.Fprintf(os.Stderr, " done in %s\n", time.Since(dbStart).Round(time.Millisecond))
 	return nil
 }
 

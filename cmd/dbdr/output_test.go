@@ -7,7 +7,7 @@ func TestPerDatabasePath(t *testing.T) {
 		base, database, want string
 	}{
 		{"dump.sql", "analytics", "dump_analytics.sql"},
-		{"dbdump_20260711_193000.sql", "billing", "dbdump_20260711_193000_billing.sql"},
+		{"dbdr_20260711_193000.sql", "billing", "dbdr_20260711_193000_billing.sql"},
 		{"dump", "analytics", "dump_analytics"}, // no extension
 	}
 	for _, tc := range cases {

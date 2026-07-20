@@ -1,10 +1,10 @@
-# dbdump
+# dbdr
 
 A dependency-ordered database dump utility. Connects to a database, introspects
 its schema, and writes a single `.sql` file containing `CREATE` statements
-(and, unless `-so`/`--schema-only` is set, `INSERT` statements) ordered so
+(and, unless `--only=schema` is set, `INSERT` statements) ordered so
 that every table is created before any view or materialized view that
-depends on it. Every dump (other than `--data-only`, which assumes the
+depends on it. Every dump (other than `--only=data`, which assumes the
 destination already has one) opens with `CREATE DATABASE IF NOT EXISTS`,
 so replaying it works against a destination that doesn't have the
 database at all yet, not just one that's merely missing tables.
@@ -18,14 +18,21 @@ into the CLI and backend registry but not yet implemented.
 ## Usage
 
 ```
-dbdump -db=<database> -un=<username> -pw=<password> [options]
+dbdr -db=<database> -un=<username> [options]
 ```
 
 Long-form flags take two dashes (`--database`); short aliases take one
 (`-db`). Both `-flag` and `--flag` work for any flag in Go's `flag`
 package -- the single/double distinction here is just the documented style,
 matching the convention most CLIs use to visually separate long names from
-short aliases.
+short aliases. Frequently-used flags have a short alias; advanced/rare ones
+only have the long form, so you type a descriptive name instead of
+memorizing a code.
+
+**Password:** never a flag, never visible in `ps` or shell history. Checked
+in order -- the `DBDR_PASSWORD` environment variable, an interactive prompt
+with echo off (if stdin is a terminal), or a line read from stdin (if
+piped, e.g. `echo "$SECRET" | dbdr ...`).
 
 ## Flags
 
@@ -33,102 +40,98 @@ short aliases.
 |---|---|---|
 | `--database` | `-db` | Name of the database to dump; comma-separated for multiple (`-db=a,b,c`), or `all` to dump every database on the server |
 | `--username` | `-un` | Username to connect with (required) |
-| `--password` | `-pw` | Password to connect with |
 | `--hostname` | `-hn` | Host/IP of the database server (default `localhost`) |
 | `--port-number` | `-pn` | Port to connect on (default `9000` for ClickHouse, `5432` for Postgres, `3306` for MySQL) |
-| `--http-port` | `-hport` | HTTP port for ClickHouse's `--format=native` raw data streaming (default `8123`); unused for Postgres, which streams over the same connection as everything else |
-| `--database-type` | `-dt` | `clickhouse` \| `postgres` \| `mysql` (default `clickhouse`) |
-| `--schema-only` | `-so` | Dump only `CREATE` statements, no data |
-| `--data-only` | `-do` | Dump only `INSERT`/native-format data, no `CREATE`/`DROP` (assumes schema already exists at the destination) -- mutually exclusive with `--schema-only` |
-| `--format` | `-fmt` | `sql` (portable `INSERT` statements, default; ClickHouse only for now -- see below) \| `native` (the database's own binary wire format -- ClickHouse's `Native` format or Postgres's binary `COPY` format -- fastest, but tied to that engine; requires `--data-only` -- see below) |
-| `--add-drop-statement` | `-ads` | Precede each `CREATE` with `DROP ... IF EXISTS` (default `false` -- see below) |
-| `--split-insert-size` | `-sis` | Rows per multi-row `INSERT` statement; unset (or `0`) means single-row `INSERT`s, any positive value groups that many rows per statement |
-| `--data-compact` | `-dc` | `true` = compact/machine-friendly single-line INSERTs, `false` = pretty/human-readable, one row per line (default `true`) |
-| `--dump-mv-data` | `-dmvd` | Dump an explicit data snapshot for materialized views (default `false` -- see below) |
-| `--split-dump-per-database` | `-sdpd` | With multiple `--database` values, one output file per database (default `true`); `false` combines them into one file |
-| `--fetch-batch-size` | `-fbs` | Rows fetched per query for tables with a usable sorting key (default 100000) -- see below |
-| `--fetch-retries` | `-fr` | Retry attempts per chunk on a transient network/connection error before giving up (default 5) |
-| `--compress` | `-c` | Compress the output as it's written: `none`, `gzip`, `zip` (default `none`) |
-| `--output` | `-o` | Output file path (default `<database>_<timestamp>.sql`, with `.gz`/`.zip` appended automatically when `--compress` is set, and `_<database>` inserted per file when splitting a multi-database dump) |
+| `--engine` | `-e` | `clickhouse` \| `postgres` \| `mysql` (default `clickhouse`) |
+| `--only` | | `schema` (`CREATE` statements, no data) or `data` (`INSERT`/native-format data, no `CREATE`/`DROP`; assumes schema already exists at the destination); unset dumps both |
+| `--format` | `-fmt` | `sql` (portable `INSERT` statements, default; ClickHouse only for now -- see below) \| `native` (the database's own binary wire format -- ClickHouse's `Native` format or Postgres's binary `COPY` format -- fastest, but tied to that engine; requires `--only=data` -- see below) |
+| `--output` | `-o` | Output file path (default `<database>_<timestamp>.sql`, with `.gz`/`.zip` appended automatically when `--compress` is set, and `_<database>` inserted per file when dumping multiple databases) |
 
-Two more flags exist outside the table above because they short-circuit
+Advanced (long form only -- these have sensible defaults, most runs never
+need to touch them):
+
+| Flag | Description |
+|---|---|
+| `--http-port` | HTTP port for ClickHouse's `--format=native` raw data streaming (default `8123`); unused for Postgres, which streams over the same connection as everything else |
+| `--add-drop-statement` | Precede each `CREATE` with `DROP ... IF EXISTS` (default `false` -- see below) |
+| `--split-insert-size` | Rows per multi-row `INSERT` statement; unset (or `0`) means single-row `INSERT`s, any positive value groups that many rows per statement |
+| `--data-compact` | `true` (default) = compact/machine-friendly single-line INSERTs, `false` = pretty/human-readable, one row per line |
+| `--dump-mv-data` | Dump an explicit data snapshot for materialized views (default `false` -- see below) |
+| `--fetch-batch-size` | Rows fetched per query for tables with a usable sorting key (default 100000) -- see below |
+| `--fetch-retries` | Retry attempts per chunk on a transient network/connection error before giving up (default 5) |
+| `--compress` | Compress the output as it's written: `none`, `gzip`, `zip` (default `none`) |
+
+Two more flags exist outside the tables above because they short-circuit
 before any of the flags above are even parsed:
 
 | Flag | Alias | Description |
 |---|---|---|
-| `--help` | `-h` | Print full usage (grouped flags, the raw flag list, and examples) and exit. Also shown for a bare `dbdump` with no arguments. |
+| `--help` | `-h` | Print full usage (grouped flags, the raw flag list, and examples) and exit. Also shown for a bare `dbdr` with no arguments. |
 | `--version` | `-v` | Print the build's version, commit, and build date, and exit |
 
-`dbdump` also has two subcommands, each with its own independent flag set
-(run either with no arguments for its full reference): `dbdump restore`
-(see [Fastest dumps](#fastest-dumps---formatnative-and-dbdump-restore)
-below) and `dbdump list-databases` (see below).
+`dbdr` also has two subcommands, each with its own independent flag set
+(run either with no arguments for its full reference): `dbdr restore`
+(see [Fastest dumps](#fastest-dumps---formatnative-and-dbdr-restore)
+below) and `dbdr list-databases` (see below).
 
 ## Examples
 
 ```sh
 # List databases on a server before deciding what to dump
-dbdump list-databases -un=default -pw=secret -hn=10.0.0.5
+dbdr list-databases -un=default -hn=10.0.0.5
 
 # Single database, split-insert batches of 200, pretty-printed, gzip-compressed
-dbdump -db=analytics -un=default -pw=secret -hn=10.0.0.5 -pn=9000 \
-  -sis=200 -dc=false -c=gzip -o=analytics_dump.sql
+dbdr -db=analytics -un=default -hn=10.0.0.5 -pn=9000 \
+  --split-insert-size=200 --data-compact=false --compress=gzip -o=analytics_dump.sql
 
-# Multiple databases -> one file per database (default split behavior)
-dbdump -db=analytics,billing,logs -un=default -pw=secret
-
-# Multiple databases -> combined into a single file
-dbdump -db=analytics,billing -un=default -pw=secret -sdpd=false -o=combined.sql
+# Multiple databases -> one file per database (always split)
+dbdr -db=analytics,billing,logs -un=default
 
 # Fastest possible dump (ClickHouse): structure as SQL, data as one Native-format zip
-dbdump -db=analytics -un=default -pw=secret -so -o=schema.sql
-dbdump -db=analytics -un=default -pw=secret -do -fmt=native -o=native_dump.zip
+dbdr -db=analytics -un=default --only=schema -o=schema.sql
+dbdr -db=analytics -un=default --only=data -fmt=native -o=native_dump.zip
 
 # ...and restoring that pair into another ClickHouse server
-dbdump restore -un=default -pw=secret -hn=10.0.0.6 \
+dbdr restore -un=default -hn=10.0.0.6 \
   --schema=schema.sql --data=native_dump.zip
 
 # Same fastest-path pattern against Postgres (schema dump + --format=native
 # are implemented; --format=sql's data path isn't yet -- see below)
-dbdump -db=analytics -un=postgres -pw=secret -dt=postgres -so -o=schema.sql
-dbdump -db=analytics -un=postgres -pw=secret -dt=postgres -do -fmt=native -o=native_dump.zip
-dbdump restore -un=postgres -pw=secret -hn=10.0.0.6 -dt=postgres \
+dbdr -db=analytics -un=postgres -e=postgres --only=schema -o=schema.sql
+dbdr -db=analytics -un=postgres -e=postgres --only=data -fmt=native -o=native_dump.zip
+dbdr restore -un=postgres -hn=10.0.0.6 -e=postgres \
   --schema=schema.sql --data=native_dump.zip
 ```
 
-Run `dbdump` with no arguments for the full flag reference and more examples.
+Run `dbdr` with no arguments for the full flag reference and more examples.
 
-## Multiple databases: `--database`/`-db` and `--split-dump-per-database`/`-sdpd`
+## Multiple databases: `--database`/`-db`
 
 `-db` accepts a comma-separated list (`-db=a,b,c`). Each database is
 introspected and dumped independently -- dependency ordering, the
 materialized-view handling below, and everything else in this document
 applies per database; nothing is shared or ordered *across* databases.
-
-By default (`-sdpd` / `--split-dump-per-database=true`), each database gets
-its own output file, named by inserting `_<database>` before the
-extension of `--output` (or the computed default). With `-sdpd=false`,
-every database is written into a single combined file, one after another,
-separated by a comment divider.
+Each database gets its own output file, named by inserting `_<database>`
+before the extension of `--output` (or the computed default).
 
 `-db=all` dumps every database on the server, resolved the same way as
-`dbdump list-databases` (so `system`/`information_schema`/`default` are
+`dbdr list-databases` (so `system`/`information_schema`/`default` are
 excluded there too). Since the list isn't known until after connecting,
-`dbdump` prints what it resolved to before dumping anything. `all` can't
+`dbdr` prints what it resolved to before dumping anything. `all` can't
 be combined with other database names (`-db=all,analytics` is rejected).
 
-## `dbdump list-databases`
+## `dbdr list-databases`
 
 A separate subcommand, not a flag on the main dump command -- run
-`dbdump list-databases` with no arguments for its own full flag reference
+`dbdr list-databases` with no arguments for its own full flag reference
 (it takes the same connection flags: `--hostname`/`--port-number`/
-`--database-type`/`--username`/`--password`). Connects and prints every
+`--engine`/`--username`). Connects and prints every
 database on the server (one per line to stdout), then exits without
 dumping anything. Useful for discovering what's available before
 deciding what to pass to `-db`.
 
 ```sh
-dbdump list-databases -un=default -pw=secret -hn=10.0.0.5
+dbdr list-databases -un=default -hn=10.0.0.5
 ```
 
 ClickHouse-managed databases that are never a meaningful dump target are
@@ -144,7 +147,7 @@ ClickHouse's `default`) it's left in the listing rather than filtered out.
 
 `-db=all` uses this same per-backend filtering.
 
-## `--add-drop-statement`/`-ads`
+## `--add-drop-statement`
 
 Off by default. With it off, every `CREATE` statement in the dump has no
 `DROP` before it -- if the destination already has an object with that
@@ -155,7 +158,7 @@ whole job is generating a file full of schema-mutating statements: it
 means running the dump against the wrong (e.g. production) database by
 mistake fails fast instead of quietly wiping it out.
 
-Turn it on (`-ads`) when you actually want drop-and-replace semantics --
+Turn it on (`--add-drop-statement`) when you actually want drop-and-replace semantics --
 recreating a database from scratch, refreshing a staging environment from
 a snapshot, etc. Every object gets `DROP ... IF EXISTS` right before its
 `CREATE`, with one exception: Views and MaterializedViews are dropped
@@ -170,7 +173,7 @@ ClickHouse's `system.tables.dependencies_table` column only tracks one
 relationship (a materialized view's read dependency on its source table),
 and even then only in the reverse direction of what's needed for ordering.
 It does **not** track a materialized view's `TO`-target or a plain view's
-source tables at all. `dbdump` builds a complete dependency graph by
+source tables at all. `dbdr` builds a complete dependency graph by
 combining that column (reversed) with best-effort parsing of each object's
 DDL (`FROM`/`JOIN` clauses, `TO` targets, `Distributed` engine arguments,
 and `Dictionary` `SOURCE(CLICKHOUSE(...))` clauses), then topologically
@@ -214,14 +217,14 @@ ClickHouse) it has to run from a *different* database than the one being
 created -- you can't be connected to a database and create it at the same
 time. The dump still emits a plain `CREATE DATABASE "name";` up front (no
 `IF NOT EXISTS`, matching `pg_dump`'s own convention, since there's no
-alternative syntax), but `dbdump restore` makes this idempotent on its own:
+alternative syntax), but `dbdr restore` makes this idempotent on its own:
 it recognizes its own `CREATE DATABASE` statements, creates the database
 via a connection to the `postgres` maintenance database, and treats
 "already exists" (SQLSTATE `42P04`) as success -- so replaying the same
 dump twice behaves the same as it does for ClickHouse/MySQL, even though
 the raw SQL text can't express `IF NOT EXISTS` directly. Every other
 statement then routes to a connection scoped to that just-created
-database -- Postgres has no cross-database queries or `USE`, so `dbdump`
+database -- Postgres has no cross-database queries or `USE`, so `dbdr`
 holds one live connection per database touched during a run rather than
 switching a single connection's target the way ClickHouse does; this is
 entirely internal and invisible from the CLI.
@@ -240,7 +243,7 @@ either an explicit `TO <table>` target, or (if no `TO` clause) an internal
 table ClickHouse manages for it. Either way, that data can be reproduced
 two different ways on replay, and they are **not both safe at once**:
 
-1. **Dump it explicitly** (`-dmvd` / `--dump-mv-data`): the target table's
+1. **Dump it explicitly** (`--dump-mv-data`): the target table's
    own data is written out as `INSERT` statements, same as any other
    table, giving an exact point-in-time snapshot.
 2. **Let the trigger repopulate it**: create the materialized view first,
@@ -259,7 +262,7 @@ common, and dumping MV data unconditionally breaks one of them.
 
 **`--dump-mv-data=false` (default):** no materialized view's own data is
 dumped, and neither is the data of any table that's an explicit
-`TO`-target of one. To make that safe, `dbdump` also restructures the file
+`TO`-target of one. To make that safe, `dbdr` also restructures the file
 itself: every `CREATE`/`DROP` statement for every object comes first,
 *then* every `INSERT` statement follows. That way even a plain top-to-bottom
 replay has every materialized view already in place before any source
@@ -304,7 +307,7 @@ equivalent and no interleaved-vs-two-phase choice to make here -- instead:
   **excluded from `--format=native`'s data entirely** -- there's nothing
   to `COPY` out of a `WITH NO DATA` view, and even a populated one
   couldn't be loaded back in via `COPY` regardless.
-- After `dbdump restore` finishes loading `--data`, a new step --
+- After `dbdr restore` finishes loading `--data`, a new step --
   `Dumper.Finalize` -- runs `REFRESH MATERIALIZED VIEW` for every
   materialized view Postgres's own catalog (`pg_matviews.ispopulated =
   false`) still shows as unpopulated. No dumped-object bookkeeping is
@@ -317,10 +320,10 @@ equivalent and no interleaved-vs-two-phase choice to make here -- instead:
   reloading old cached output.
 
 One ordering detail this depends on: `Finalize` only runs when a given
-`dbdump restore` invocation actually loaded `--data`. A schema-only
+`dbdr restore` invocation actually loaded `--data`. A schema-only
 restore leaves every materialized view `WITH NO DATA` and does *not* try
 to refresh it (there's no base-table data yet to refresh it *against*) --
-otherwise a later, separate `--data-only` restore invocation would find
+otherwise a later, separate `--only=data` restore invocation would find
 the view already marked populated (even though it was refreshed empty)
 and skip it, leaving it permanently stale. This was caught by testing the
 common two-step "load structure, then data separately" workflow end to
@@ -350,39 +353,40 @@ handled, but differently, because Postgres treats them differently:
   the `CREATE TABLE` already took care of -- unlike `OWNED BY`, it
   doesn't need to wait for data).
 
-## Splitting structure and data: `--schema-only`/`-so` and `--data-only`/`-do`
+## Splitting structure and data: `--only`
 
-Mutually exclusive. `--schema-only` writes every `CREATE` (and `DROP`, if
+`--only=schema` writes every `CREATE` (and `DROP`, if
 `--add-drop-statement` is set) with no `INSERT` statements at all.
-`--data-only` is the mirror image: every `INSERT`/native-format data, no
+`--only=data` is the mirror image: every `INSERT`/native-format data, no
 `CREATE`/`DROP`, on the assumption that the schema (including any
-materialized views) already exists at the destination. This flag pair
-itself is shared across backends; the paragraphs below describing *why*
-materialized views come out right are ClickHouse-specific -- the Postgres
-mechanism (`Finalize` refreshing views after data loads) is covered in
+materialized views) already exists at the destination. Leaving `--only`
+unset dumps both. This flag itself is shared across backends; the
+paragraphs below describing *why* materialized views come out right are
+ClickHouse-specific -- the Postgres mechanism (`Finalize` refreshing views
+after data loads) is covered in
 [Materialized views and sequences (Postgres)](#materialized-views-and-sequences-postgres).
 
 This pairs naturally with the default `--dump-mv-data=false` behavior
-above: load a `--schema-only` dump first (creating every materialized
-view), then a `--data-only` dump of the same database second -- as the
+above: load a `--only=schema` dump first (creating every materialized
+view), then a `--only=data` dump of the same database second -- as the
 source tables' rows are inserted, the materialized views that already
 exist trigger and populate their targets live, exactly as if you'd run
-a single combined dump. Verified live: a `--schema-only` dump loaded into
-an empty database, followed by a `--data-only` dump of the same source,
+a single combined dump. Verified live: a `--only=schema` dump loaded into
+an empty database, followed by a `--only=data` dump of the same source,
 reproduced the source's materialized view output exactly.
 
-`--data-only` uses the same rules as every other mode for which
+`--only=data` uses the same rules as every other mode for which
 entities' data gets written (see `--dump-mv-data` above) -- with the
 default `--dump-mv-data=false`, a materialized view's own data is still
 never dumped explicitly, since the point of this pairing is to let the
 already-loaded MV's trigger do that work.
 
-## Fastest dumps: `--format=native` and `dbdump restore`
+## Fastest dumps: `--format=native` and `dbdr restore`
 
-`--format=native` (with `-do`) writes each table's data in the target
+`--format=native` (with `--only=data`) writes each table's data in the target
 database's own binary wire format instead of portable `INSERT`
 statements -- ClickHouse's `Native` format, or Postgres's binary `COPY`
-format, depending on `--database-type`. Measured speedups on ClickHouse:
+format, depending on `--engine`. Measured speedups on ClickHouse:
 **~3x faster / ~4x smaller** in local testing on a 2M-row table, and
 **~10x faster on a real production dump** (a database that took the SQL
 path 26 minutes finished in 2m41s over `--format=native`; `done in
@@ -413,8 +417,8 @@ entries in one stream" the way zip does) and is rejected with an error
 explaining the alternative.
 
 Because native-format files carry no schema, `--format=native` requires
-`--data-only` and is meant to be paired with a separate `--schema-only`
-dump, exactly like the `--schema-only`/`--data-only` pairing above -- for
+`--only=data` and is meant to be paired with a separate `--only=schema`
+dump, exactly like the `--only` pairing above -- for
 ClickHouse, the same live-trigger repopulation story for materialized
 views applies here too; for Postgres, materialized views are excluded
 from `--format=native`'s output entirely and repopulated a different way
@@ -422,21 +426,21 @@ from `--format=native`'s output entirely and repopulated a different way
 
 ### Design: how the dump side actually works
 
-**No decoding, by design.** Every other data path in `dbdump` reads rows
+**No decoding, by design.** Every other data path in `dbdr` reads rows
 through the ClickHouse Go driver, which decodes each row into typed Go
 values via reflection and then formats each value back into SQL text.
 That per-row work is most of what the SQL path spends its time on.
 `--format=native` skips it entirely: `SELECT * FROM db.table FORMAT
 Native` asks the server to return its own internal columnar block
 format -- close to what's already sitting in memory server-side -- and
-`dbdump` just copies those bytes verbatim from the HTTP response body
+`dbdr` just copies those bytes verbatim from the HTTP response body
 into the output file (`io.Copy`, no `Scan`, no reflection, no string
 building). That's the entire source of the speedup.
 
 **Two connections, two jobs.** Metadata work (introspecting tables,
 resolving dependency order, running `count()` and the range-boundary
 query below) still goes over the same native TCP protocol connection
-used everywhere else in `dbdump`. Row *data* goes over a separate plain
+used everywhere else in `dbdr`. Row *data* goes over a separate plain
 HTTP connection instead, because getting `FORMAT Native` as a raw,
 undecoded byte stream isn't something the native-protocol Go driver's
 API supports -- it's built entirely around row-by-row `Scan`.
@@ -488,10 +492,10 @@ black box.
 
 A `--format=native` dump isn't a single-file SQL replay -- `Native` files
 need `INSERT INTO table FORMAT Native`, not a generic SQL client.
-`dbdump restore` handles both halves of the pair:
+`dbdr restore` handles both halves of the pair:
 
 ```sh
-dbdump restore -un=default -pw=secret -hn=<host> \
+dbdr restore -un=default -hn=<host> \
   --schema=schema.sql --data=native_dump.zip
 ```
 
@@ -506,20 +510,20 @@ so a retry can reopen the zip entry from scratch (`zip.File.Open` is
 safely callable more than once) instead of needing a seekable stream, and
 `archive/zip` transparently decompresses an entry regardless of whether
 it was DEFLATE-compressed or stored raw, so this works the same way for
-either `--compress` setting the dump used. Run `dbdump restore` with no
+either `--compress` setting the dump used. Run `dbdr restore` with no
 arguments for its full flag reference.
 
 ### Postgres: binary `COPY` internals
 
 The dump/restore CLI usage is identical to ClickHouse's above (same
-flags, same `.zip` layout, same `dbdump restore --schema --data`
-invocation -- just add `-dt=postgres`); everything below is what happens
+flags, same `.zip` layout, same `dbdr restore --schema --data`
+invocation -- just add `-e=postgres`); everything below is what happens
 underneath it.
 
 **Same idea, Postgres's own primitive.** Postgres's binary `COPY` format
 plays the same role ClickHouse's `Native` format does: `COPY (SELECT *
 FROM table) TO STDOUT (FORMAT binary)` gets the server's own binary tuple
-encoding directly, and `dbdump` copies those bytes straight into the zip
+encoding directly, and `dbdr` copies those bytes straight into the zip
 entry -- no per-row scanning or text formatting. Restoring is the mirror
 image: `COPY table FROM STDIN (FORMAT binary)`.
 
@@ -578,7 +582,7 @@ range) instead.
 
 - Plain views have no storage of their own and are never dumped with data.
 - Materialized views are dumped `WITH NO DATA` and excluded from
-  `--format=native`'s data entirely, then repopulated by `dbdump
+  `--format=native`'s data entirely, then repopulated by `dbdr
   restore`'s `Finalize` step -- see
   [Materialized views and sequences (Postgres)](#materialized-views-and-sequences-postgres).
 - Sequences (both `SERIAL`-owned and identity-column) have no row data of
@@ -588,20 +592,20 @@ range) instead.
 - Foreign tables and standalone (not column-owned) sequences aren't
   introspected yet -- see [Known limitations](#known-limitations).
 
-## Large tables: `--fetch-batch-size`/`-fbs` and `--fetch-retries`/`-fr`
+## Large tables: `--fetch-batch-size` and `--fetch-retries`
 
 This section describes the **ClickHouse `--format=sql` data path's**
-cursor-based chunking specifically. `--fetch-batch-size`/`-fbs` and
-`--fetch-retries`/`-fr` are shared flags, but `--format=native`'s
+cursor-based chunking specifically. `--fetch-batch-size` and
+`--fetch-retries` are shared flags, but `--format=native`'s
 chunking (both backends) works differently and is covered in its own
 section above -- range-based rather than cursor-based, since neither
-native format lets `dbdump` decode a chunk's last row to build the next
+native format lets `dbdr` decode a chunk's last row to build the next
 chunk's query.
 
 A table with a usable sorting key (i.e. `system.tables.sorting_key` isn't
 empty or `tuple()` -- true for essentially every real MergeTree-family
 table) is never read with one unbounded `SELECT * FROM table`. Instead
-it's paginated by key range: `dbdump` fetches `--fetch-batch-size` rows
+it's paginated by key range: `dbdr` fetches `--fetch-batch-size` rows
 at a time (default 100,000), ordered by the table's own sorting key, using
 `WHERE (key...) > (last...)` to pick up where the previous chunk left off
 (row-wise tuple comparison, so this works the same whether the key is one
@@ -614,7 +618,7 @@ busy server can stall on for minutes -- background merges, resource
 contention, anything -- and clickhouse-go's read timeout (5 minutes by
 default) then kills the connection. Without chunking, that failure costs
 the entire table's progress; you start over from row zero. With chunking,
-a transient failure only costs the current chunk: `dbdump` reconnects and
+a transient failure only costs the current chunk: `dbdr` reconnects and
 retries it (up to `--fetch-retries` times, default 5, with exponential
 backoff) using the exact same key range, then continues from there.
 Because the previous chunk's cursor is only advanced after a chunk
@@ -629,7 +633,7 @@ there's no key to paginate by.
 ## Compressed output: `--compress`
 
 `--compress=gzip` or `--compress=zip` wraps the output file in a streaming
-compressor: SQL text is compressed incrementally as `dbdump` generates it
+compressor: SQL text is compressed incrementally as `dbdr` generates it
 (each `Write` call flows straight through gzip's DEFLATE stream or the
 zip entry's DEFLATE stream), not buffered in full and compressed as a
 separate pass afterward. Both formats produce standard, valid archives --
@@ -668,8 +672,8 @@ per-chunk compression work happens as data streams in.
   the original large-table timeout risk for that specific table.
 - **Postgres:** `--format=sql`'s data path (portable `INSERT` statements)
   isn't implemented yet -- `Dump()` returns a clear error if you ask for
-  it without `--schema-only`. Use `--format=native` (paired with
-  `--schema-only`) in the meantime.
+  it without `--only=schema`. Use `--format=native` (paired with
+  `--only=schema`) in the meantime.
 - **Postgres:** foreign tables and standalone (not column-owned)
   sequences aren't introspected or dumped.
 - **Postgres:** `--format=native` chunking splits on the table's primary
@@ -718,4 +722,4 @@ VERSION=v1.2.3 scripts/build.sh       # pin the embedded version string
 
 Every run writes `dist/checksums.txt` (sha256, verifiable with `shasum -a
 256 -c checksums.txt` or `sha256sum -c checksums.txt`). Check the embedded
-version of any binary with `dbdump --version`.
+version of any binary with `dbdr --version`.

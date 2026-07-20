@@ -160,7 +160,7 @@ func (d *Dumper) ListDatabases(ctx context.Context) ([]string, error) {
 	return names, nil
 }
 
-// Exec runs a single DDL/DML statement, for `dbdump restore` replaying a
+// Exec runs a single DDL/DML statement, for `dbdr restore` replaying a
 // schema.sql's CREATE statements. It special-cases CREATE DATABASE: since
 // Postgres requires connecting to a different database to create one, and
 // has no IF NOT EXISTS for it, Exec creates the database via the
@@ -235,7 +235,7 @@ func (d *Dumper) dumpSchema(ctx context.Context, w io.Writer, cfg *config.Config
 		return fmt.Errorf("postgres: introspect database %q: %w", cfg.Database, err)
 	}
 
-	fmt.Fprintf(w, "-- dbdump: Postgres dump of database %q\n", cfg.Database)
+	fmt.Fprintf(w, "-- dbdr: Postgres dump of database %q\n", cfg.Database)
 	fmt.Fprintf(w, "-- generated: %s\n", time.Now().Format(time.RFC3339))
 	fmt.Fprintf(w, "-- entities: %d\n", len(entities))
 
@@ -243,7 +243,7 @@ func (d *Dumper) dumpSchema(ctx context.Context, w io.Writer, cfg *config.Config
 	// this statement (creating the database via the maintenance connection
 	// and treating "already exists" as success) to stay idempotent like
 	// the other backends despite the raw SQL text differing. See Exec.
-	fmt.Fprintf(w, "-- note: Postgres has no CREATE DATABASE IF NOT EXISTS; dbdump restore\n")
+	fmt.Fprintf(w, "-- note: Postgres has no CREATE DATABASE IF NOT EXISTS; dbdr restore\n")
 	fmt.Fprintf(w, "-- makes this idempotent on its own (see README), but replaying this file\n")
 	fmt.Fprintf(w, "-- with a different SQL client against an existing database will error here.\n")
 	fmt.Fprintln(w)
@@ -262,7 +262,7 @@ func (d *Dumper) dumpSchema(ctx context.Context, w io.Writer, cfg *config.Config
 	}
 
 	fmt.Fprintf(w, "-- note: materialized views are created WITH NO DATA and populated by\n")
-	fmt.Fprintf(w, "-- `dbdump restore`'s Finalize step after base table data is loaded --\n")
+	fmt.Fprintf(w, "-- `dbdr restore`'s Finalize step after base table data is loaded --\n")
 	fmt.Fprintf(w, "-- Postgres has no live-trigger repopulation the way ClickHouse does, and\n")
 	fmt.Fprintf(w, "-- COPY is rejected against a materialized view (see README).\n\n")
 

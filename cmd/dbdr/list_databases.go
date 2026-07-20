@@ -20,13 +20,12 @@ var listDatabasesDefaultPorts = map[config.DatabaseType]int{
 	config.MySQL:      3306,
 }
 
-// listDatabasesArgs holds the parsed flags for the `dbdump list-databases`
+// listDatabasesArgs holds the parsed flags for the `dbdr list-databases`
 // subcommand.
 type listDatabasesArgs struct {
 	Hostname     string
 	Port         int
 	Username     string
-	Password     string
 	DatabaseType config.DatabaseType
 }
 
@@ -41,11 +40,16 @@ func runListDatabases(args []string) error {
 		return err
 	}
 
+	password, err := config.ResolvePassword()
+	if err != nil {
+		return err
+	}
+
 	connCfg := &config.Config{
 		Hostname:     la.Hostname,
 		Port:         la.Port,
 		Username:     la.Username,
-		Password:     la.Password,
+		Password:     password,
 		DatabaseType: la.DatabaseType,
 	}
 
@@ -62,7 +66,7 @@ func runListDatabases(args []string) error {
 }
 
 func parseListDatabasesArgs(args []string) (*listDatabasesArgs, error) {
-	fs := flag.NewFlagSet("dbdump list-databases", flag.ContinueOnError)
+	fs := flag.NewFlagSet("dbdr list-databases", flag.ContinueOnError)
 	fs.Usage = func() { printListDatabasesUsage(fs) }
 
 	var hostname, hostname2 string
@@ -70,20 +74,16 @@ func parseListDatabasesArgs(args []string) (*listDatabasesArgs, error) {
 	fs.StringVar(&hostname2, "hn", "", "Alias for --hostname")
 
 	var port, port2 int
-	fs.IntVar(&port, "port-number", 0, "Port the database server listens on (defaults per --database-type)")
+	fs.IntVar(&port, "port-number", 0, "Port the database server listens on (defaults per --engine)")
 	fs.IntVar(&port2, "pn", 0, "Alias for --port-number")
 
 	var username, username2 string
 	fs.StringVar(&username, "username", "", "Username to connect with (required)")
 	fs.StringVar(&username2, "un", "", "Alias for --username")
 
-	var password, password2 string
-	fs.StringVar(&password, "password", "", "Password to connect with")
-	fs.StringVar(&password2, "pw", "", "Alias for --password")
-
-	var dbType, dbType2 string
-	fs.StringVar(&dbType, "database-type", string(config.ClickHouse), "clickhouse | postgres | mysql")
-	fs.StringVar(&dbType2, "dt", "", "Alias for --database-type")
+	var engine, engine2 string
+	fs.StringVar(&engine, "engine", string(config.ClickHouse), "clickhouse | postgres | mysql")
+	fs.StringVar(&engine2, "e", "", "Alias for --engine")
 
 	if len(args) == 0 {
 		fs.Usage()
@@ -96,8 +96,7 @@ func parseListDatabasesArgs(args []string) (*listDatabasesArgs, error) {
 	la := &listDatabasesArgs{
 		Hostname:     firstNonEmptyString(hostname2, hostname),
 		Username:     firstNonEmptyString(username2, username),
-		Password:     firstNonEmptyString(password2, password),
-		DatabaseType: config.DatabaseType(strings.ToLower(firstNonEmptyString(dbType2, dbType))),
+		DatabaseType: config.DatabaseType(strings.ToLower(firstNonEmptyString(engine2, engine))),
 	}
 
 	if la.Username == "" {
@@ -116,18 +115,21 @@ func parseListDatabasesArgs(args []string) (*listDatabasesArgs, error) {
 }
 
 func printListDatabasesUsage(fs *flag.FlagSet) {
-	fmt.Fprintf(os.Stderr, `dbdump list-databases - list databases available on a server and exit
+	fmt.Fprintf(os.Stderr, `dbdr list-databases - list databases available on a server and exit
 (no dump is taken)
 
 Usage:
-  dbdump list-databases -un=<username> -pw=<password> [options]
+  dbdr list-databases -un=<username> [options]
 
 Flags:
   --hostname, -hn          Host/IP of the database server (default "localhost")
-  --port-number, -pn       Port to connect on (default depends on --database-type)
-  --database-type, -dt     clickhouse | postgres | mysql (default "clickhouse")
+  --port-number, -pn       Port to connect on (default depends on --engine)
+  --engine, -e             clickhouse | postgres | mysql (default "clickhouse")
   --username, -un          Username to connect with (required)
-  --password, -pw          Password to connect with
+
+Password: never a flag. Checked in order -- the DBDR_PASSWORD environment
+variable, an interactive prompt (if stdin is a terminal), or a line read
+from stdin (if piped), so it's never visible in `+"`ps`"+` or shell history.
 
 Prints one database name per line to stdout. ClickHouse-managed databases
 that are never a meaningful dump target are omitted ("system",
@@ -135,7 +137,7 @@ that are never a meaningful dump target are omitted ("system",
 only "template0"/"template1".
 
 Examples:
-  dbdump list-databases -un=default -pw=secret -hn=10.0.0.5
-  dbdump list-databases -un=postgres -pw=secret -hn=10.0.0.5 -dt=postgres
+  dbdr list-databases -un=default -hn=10.0.0.5
+  dbdr list-databases -un=postgres -hn=10.0.0.5 -e=postgres
 `)
 }

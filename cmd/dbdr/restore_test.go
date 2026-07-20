@@ -10,7 +10,7 @@ import (
 )
 
 func TestReadSQLStatements(t *testing.T) {
-	content := `-- dbdump: ClickHouse dump of database "shop"
+	content := `-- dbdr: ClickHouse dump of database "shop"
 -- generated: 2026-07-12T00:00:00Z
 
 CREATE DATABASE IF NOT EXISTS shop;

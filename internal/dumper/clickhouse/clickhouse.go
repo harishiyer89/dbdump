@@ -81,7 +81,7 @@ func (d *Dumper) reconnect(ctx context.Context, cfg *config.Config) error {
 	return d.Connect(ctx, cfg)
 }
 
-// Exec runs a single DDL/DML statement, for `dbdump restore` replaying a
+// Exec runs a single DDL/DML statement, for `dbdr restore` replaying a
 // schema.sql's CREATE statements.
 func (d *Dumper) Exec(ctx context.Context, statement string) error {
 	if d.conn == nil {
@@ -152,7 +152,7 @@ func (d *Dumper) Dump(ctx context.Context, w io.Writer, cfg *config.Config) erro
 		return fmt.Errorf("clickhouse: introspect database %q: %w", cfg.Database, err)
 	}
 	if len(entities) == 0 {
-		fmt.Fprintf(w, "-- dbdump: ClickHouse dump of database %q\n", cfg.Database)
+		fmt.Fprintf(w, "-- dbdr: ClickHouse dump of database %q\n", cfg.Database)
 		fmt.Fprintf(w, "-- database %q has no tables, views, or dictionaries\n", cfg.Database)
 		if !cfg.DataOnly {
 			fmt.Fprintln(w)
@@ -163,7 +163,7 @@ func (d *Dumper) Dump(ctx context.Context, w io.Writer, cfg *config.Config) erro
 
 	ordered, cyclic := topoSort(entities)
 
-	fmt.Fprintf(w, "-- dbdump: ClickHouse dump of database %q\n", cfg.Database)
+	fmt.Fprintf(w, "-- dbdr: ClickHouse dump of database %q\n", cfg.Database)
 	fmt.Fprintf(w, "-- generated: %s\n", time.Now().Format(time.RFC3339))
 	fmt.Fprintf(w, "-- entities: %d\n", len(ordered))
 	if cfg.SchemaOnly {

@@ -37,9 +37,9 @@ func captureUsage(t *testing.T, args []string) string {
 // TestParse_NoArgsPrintsFullUsage guards against a bug where invoking
 // Parse with zero args short-circuited to fs.Usage() before any flags had
 // been registered via fs.StringVar/fs.BoolVar, so fs.PrintDefaults (called
-// at the end of printUsage) silently printed nothing -- a bare `dbdump`
+// at the end of printUsage) silently printed nothing -- a bare `dbdr`
 // invocation showed the handwritten usage text but was missing the
-// alphabetical per-flag defaults section that `dbdump -h` still showed.
+// alphabetical per-flag defaults section that `dbdr -h` still showed.
 func TestParse_NoArgsPrintsFullUsage(t *testing.T) {
 	noArgsOutput := captureUsage(t, nil)
 	helpOutput := captureUsage(t, []string{"-h"})
@@ -59,7 +59,7 @@ func TestParse_NoArgsPrintsFullUsage(t *testing.T) {
 		t.Errorf("usage sections out of order: want grouped options, then raw flag list, then examples; got indices %d, %d, %d", groupedIdx, rawListIdx, examplesIdx)
 	}
 
-	if !strings.Contains(noArgsOutput, "-split-dump-per-database") {
+	if !strings.Contains(noArgsOutput, "-fetch-batch-size") {
 		t.Errorf("usage output is missing the fs.PrintDefaults() flag list:\n%s", noArgsOutput)
 	}
 }
@@ -109,7 +109,7 @@ func TestParse_SplitInsertSizeUnsetMeansSingleRowInserts(t *testing.T) {
 }
 
 func TestParse_SplitInsertSizeEnablesBatching(t *testing.T) {
-	cfg, err := Parse([]string{"-db=analytics", "-un=default", "-sis=200"})
+	cfg, err := Parse([]string{"-db=analytics", "-un=default", "-split-insert-size=200"})
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
@@ -121,15 +121,15 @@ func TestParse_SplitInsertSizeEnablesBatching(t *testing.T) {
 	}
 }
 
-func TestParse_SchemaOnlyAndDataOnlyMutuallyExclusive(t *testing.T) {
-	_, err := Parse([]string{"-db=analytics", "-un=default", "-so", "-do"})
+func TestParse_InvalidOnlyValue(t *testing.T) {
+	_, err := Parse([]string{"-db=analytics", "-un=default", "-only=bogus"})
 	if err == nil {
-		t.Fatal("expected an error when both -so and -do are set")
+		t.Fatal("expected an error for an invalid --only value")
 	}
 }
 
 func TestParse_DataOnlyAlone(t *testing.T) {
-	cfg, err := Parse([]string{"-db=analytics", "-un=default", "-do"})
+	cfg, err := Parse([]string{"-db=analytics", "-un=default", "-only=data"})
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
@@ -144,12 +144,12 @@ func TestParse_DataOnlyAlone(t *testing.T) {
 func TestParse_FormatNativeRequiresDataOnly(t *testing.T) {
 	_, err := Parse([]string{"-db=analytics", "-un=default", "-fmt=native"})
 	if err == nil {
-		t.Fatal("expected an error when --format=native is set without --data-only")
+		t.Fatal("expected an error when --format=native is set without --only=data")
 	}
 }
 
 func TestParse_FormatNativeWithDataOnly(t *testing.T) {
-	cfg, err := Parse([]string{"-db=analytics", "-un=default", "-do", "-fmt=native"})
+	cfg, err := Parse([]string{"-db=analytics", "-un=default", "-only=data", "-fmt=native"})
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
@@ -159,8 +159,8 @@ func TestParse_FormatNativeWithDataOnly(t *testing.T) {
 	if cfg.HTTPPort != 8123 {
 		t.Errorf("HTTPPort = %d, want default 8123", cfg.HTTPPort)
 	}
-	if !strings.HasPrefix(cfg.Output, "dbdump_native_") {
-		t.Errorf("expected default native output to be a directory named dbdump_native_..., got %q", cfg.Output)
+	if !strings.HasPrefix(cfg.Output, "dbdr_native_") {
+		t.Errorf("expected default native output to be a directory named dbdr_native_..., got %q", cfg.Output)
 	}
 }
 
@@ -175,14 +175,14 @@ func TestParse_FormatDefaultsToSQL(t *testing.T) {
 }
 
 func TestParse_InvalidFormat(t *testing.T) {
-	_, err := Parse([]string{"-db=analytics", "-un=default", "-do", "-fmt=parquet"})
+	_, err := Parse([]string{"-db=analytics", "-un=default", "-only=data", "-fmt=parquet"})
 	if err == nil {
 		t.Fatal("expected an error for an unsupported --format value")
 	}
 }
 
 func TestParse_CustomHTTPPort(t *testing.T) {
-	cfg, err := Parse([]string{"-db=analytics", "-un=default", "-do", "-fmt=native", "-hport=8124"})
+	cfg, err := Parse([]string{"-db=analytics", "-un=default", "-only=data", "-fmt=native", "-http-port=8124"})
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
@@ -219,36 +219,6 @@ func TestParse_DatabaseAllCombinedWithOthersIsAnError(t *testing.T) {
 	}
 }
 
-func TestParse_SplitDumpPerDatabaseDefaultsTrue(t *testing.T) {
-	cfg, err := Parse([]string{"-db=a,b", "-un=default"})
-	if err != nil {
-		t.Fatalf("Parse: %v", err)
-	}
-	if !cfg.SplitDumpPerDatabase {
-		t.Error("expected SplitDumpPerDatabase to default to true")
-	}
-}
-
-func TestParse_SplitDumpPerDatabaseExplicitFalseSticks(t *testing.T) {
-	cfg, err := Parse([]string{"-db=a,b", "-un=default", "-sdpd=false"})
-	if err != nil {
-		t.Fatalf("Parse: %v", err)
-	}
-	if cfg.SplitDumpPerDatabase {
-		t.Error("expected an explicit -sdpd=false to stick, not get overridden back to the long-form flag's default true")
-	}
-}
-
-func TestParse_SplitDumpPerDatabaseLongFormExplicitFalse(t *testing.T) {
-	cfg, err := Parse([]string{"-db=a,b", "-un=default", "-split-dump-per-database=false"})
-	if err != nil {
-		t.Fatalf("Parse: %v", err)
-	}
-	if cfg.SplitDumpPerDatabase {
-		t.Error("expected an explicit --split-dump-per-database=false to stick")
-	}
-}
-
 func TestParse_DefaultOutputNaming(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -256,8 +226,7 @@ func TestParse_DefaultOutputNaming(t *testing.T) {
 		wantSuffix string
 	}{
 		{"single database", []string{"-db=analytics", "-un=default"}, ""},
-		{"multi database split (default)", []string{"-db=a,b", "-un=default"}, ""},
-		{"multi database combined", []string{"-db=a,b", "-un=default", "-sdpd=false"}, ""},
+		{"multi database (always split)", []string{"-db=a,b", "-un=default"}, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
