@@ -32,8 +32,8 @@ func (d *Dumper) DumpPortableSchema(ctx context.Context, w io.Writer, cfg *confi
 	return fmt.Errorf("database type %q is not implemented yet", config.MySQL)
 }
 
-func (d *Dumper) DumpPortableData(ctx context.Context, w io.Writer, cfg *config.Config) error {
-	return fmt.Errorf("database type %q is not implemented yet", config.MySQL)
+func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *config.Config) ([]string, error) {
+	return nil, fmt.Errorf("database type %q is not implemented yet", config.MySQL)
 }
 
 func (d *Dumper) ApplyPortableSchema(ctx context.Context, cfg *config.Config, db *schema.Database) error {

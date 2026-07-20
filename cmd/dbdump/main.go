@@ -137,12 +137,21 @@ func listDatabases(ctx context.Context, d dumper.Dumper) error {
 }
 
 // dumpPortable writes each database in cfg.Databases as its own
-// engine-neutral file -- a JSON schema IR (--schema-only) or binary rows
-// (--data-only), never both combined, since they're different container
-// formats (see internal/schema and internal/portable). No destination
-// engine is named anywhere in the output; that's chosen later, at
-// restore time, via whichever -dt `dbdump restore` is given.
+// engine-neutral file(s) -- a JSON schema IR (--schema-only) or binary
+// rows (--data-only), never both combined, since they're different
+// container formats (see internal/schema and internal/portable). No
+// destination engine is named anywhere in the output; that's chosen
+// later, at restore time, via whichever -dt `dbdump restore` is given.
 func dumpPortable(ctx context.Context, d dumper.Dumper, cfg *config.Config) error {
+	if cfg.SchemaOnly {
+		return dumpPortableSchema(ctx, d, cfg)
+	}
+	return dumpPortableData(ctx, d, cfg)
+}
+
+// dumpPortableSchema writes each database's schema as one small JSON IR
+// file -- always a single file, regardless of database size.
+func dumpPortableSchema(ctx context.Context, d dumper.Dumper, cfg *config.Config) error {
 	overallStart := time.Now()
 	base := cfg.Output
 
@@ -162,21 +171,12 @@ func dumpPortable(ctx context.Context, d dumper.Dumper, cfg *config.Config) erro
 		fmt.Fprintf(os.Stderr, "dumping database %q (portable) -> %s...", dbName, actualPath)
 		dbStart := time.Now()
 
-		var dumpErr error
-		if cfg.SchemaOnly {
-			dumpErr = d.DumpPortableSchema(ctx, bw, cfg)
-		} else {
-			fmt.Fprintln(os.Stderr)
-			dumpErr = d.DumpPortableData(ctx, bw, cfg)
-		}
-
+		dumpErr := d.DumpPortableSchema(ctx, bw, cfg)
 		flushErr := bw.Flush()
 		closeErr := wc.Close()
 
 		if dumpErr != nil {
-			if cfg.SchemaOnly {
-				fmt.Fprintln(os.Stderr)
-			}
+			fmt.Fprintln(os.Stderr)
 			return fmt.Errorf("database %q: %w", dbName, dumpErr)
 		}
 		if flushErr != nil {
@@ -190,6 +190,40 @@ func dumpPortable(ctx context.Context, d dumper.Dumper, cfg *config.Config) erro
 	}
 
 	fmt.Fprintf(os.Stderr, "done in %s\n", time.Since(overallStart).Round(time.Millisecond))
+	return nil
+}
+
+// dumpPortableData writes each database's data as one or more binary-row
+// files -- the backend itself decides file count (a small table's rows
+// land in one grouped file per database, a large table gets its own
+// alongside it; see DumpPortableData's doc), so unlike every other dump
+// path here, file creation/compression happens inside the backend, not
+// via openOutput.
+func dumpPortableData(ctx context.Context, d dumper.Dumper, cfg *config.Config) error {
+	overallStart := time.Now()
+	totalFiles := 0
+	base := cfg.Output
+
+	for _, dbName := range cfg.Databases {
+		cfg.Database = dbName
+		path := base
+		if len(cfg.Databases) > 1 {
+			path = perDatabasePath(base, dbName)
+		}
+
+		fmt.Fprintf(os.Stderr, "dumping database %q (portable) -> %s...\n", dbName, path)
+		dbStart := time.Now()
+
+		written, err := d.DumpPortableData(ctx, path, cfg)
+		if err != nil {
+			return fmt.Errorf("database %q: %w", dbName, err)
+		}
+
+		totalFiles += len(written)
+		fmt.Fprintf(os.Stderr, "  %d file(s) in %s\n", len(written), time.Since(dbStart).Round(time.Millisecond))
+	}
+
+	fmt.Fprintf(os.Stderr, "done in %s (%d file(s) total)\n", time.Since(overallStart).Round(time.Millisecond), totalFiles)
 	return nil
 }
 

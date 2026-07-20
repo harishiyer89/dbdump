@@ -1,10 +1,7 @@
 package main
 
 import (
-	"fmt"
 	"io"
-	"path/filepath"
-	"strings"
 
 	"github.com/littlebitlabs/dbdump/internal/compress"
 	"github.com/littlebitlabs/dbdump/internal/config"
@@ -25,7 +22,5 @@ func ensureExt(path, ext string) string {
 // per-database output files derived from either a user-supplied --output
 // or the computed default both get a distinct, self-describing name.
 func perDatabasePath(base, database string) string {
-	ext := filepath.Ext(base)
-	stem := strings.TrimSuffix(base, ext)
-	return fmt.Sprintf("%s_%s%s", stem, database, ext)
+	return compress.InsertSuffix(base, database)
 }

@@ -345,8 +345,11 @@ func (c *Config) applyDefaultsAndValidate() error {
 			// file; see internal/schema.
 			c.Output = fmt.Sprintf("dbdump_portable_%s.dbschema", ts)
 		case c.Format == FormatPortable:
-			// Binary rows, paired with a .dbschema file; see internal/portable.
-			c.Output = fmt.Sprintf("dbdump_portable_%s.dbdata", ts)
+			// Binary rows, paired with a .dbschema file; see
+			// internal/portable. This is a base name, not necessarily the
+			// only file written -- a large table gets its own
+			// <base>_<table>.dbdump alongside it; see DumpPortableData.
+			c.Output = fmt.Sprintf("dbdump_portable_%s.dbdump", ts)
 		case len(c.Databases) == 1:
 			c.Output = fmt.Sprintf("%s_%s.sql", c.Databases[0], ts)
 		case c.SplitDumpPerDatabase:

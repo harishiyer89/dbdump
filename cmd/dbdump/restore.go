@@ -7,9 +7,11 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/littlebitlabs/dbdump/internal/compress"
 	"github.com/littlebitlabs/dbdump/internal/config"
 	"github.com/littlebitlabs/dbdump/internal/dumper"
 	"github.com/littlebitlabs/dbdump/internal/schema"
@@ -63,17 +65,19 @@ func runRestore(args []string) error {
 	defer d.Close()
 
 	portableSchema := strings.HasSuffix(rargs.SchemaPath, ".dbschema")
-	portableData := strings.HasSuffix(rargs.DataPath, ".dbdata")
+	portableData := strings.HasSuffix(rargs.DataPath, ".dbdump")
 	if rargs.SchemaPath != "" && rargs.DataPath != "" && portableSchema != portableData {
-		return fmt.Errorf("--schema and --data must both be portable (.dbschema/.dbdata) or both same-engine (schema.sql/.zip), not a mix")
+		return fmt.Errorf("--schema and --data must both be portable (.dbschema/.dbdump) or both same-engine (schema.sql/.zip), not a mix")
 	}
 
+	var portableDB *schema.Database // set when --schema is a .dbschema; used to locate --data's per-table files below
 	if rargs.SchemaPath != "" {
 		if portableSchema {
 			db, err := loadPortableSchemaFile(rargs.SchemaPath)
 			if err != nil {
 				return err
 			}
+			portableDB = db
 			if connCfg.Database == "" {
 				connCfg.Database = db.Name
 			}
@@ -95,7 +99,11 @@ func runRestore(args []string) error {
 			if connCfg.Database == "" {
 				return fmt.Errorf("--database (or -db) is required to load %s without a paired --schema", rargs.DataPath)
 			}
-			if err := restorePortableData(ctx, d, connCfg, rargs.DataPath); err != nil {
+			var tables []schema.Table
+			if portableDB != nil {
+				tables = portableDB.Tables
+			}
+			if err := restorePortableData(ctx, d, connCfg, rargs.DataPath, tables); err != nil {
 				return err
 			}
 		} else {
@@ -183,23 +191,82 @@ func loadPortableSchemaFile(path string) (*schema.Database, error) {
 	return &db, nil
 }
 
-// restorePortableData loads a .dbdata file (the engine-neutral binary row
-// format produced by `dbdump -do -fmt=portable`) via the destination
-// backend's own bulk-insert API (LoadPortableData) -- not SQL text.
-func restorePortableData(ctx context.Context, d dumper.Dumper, cfg *config.Config, dataPath string) error {
-	f, err := os.Open(dataPath)
+// restorePortableData loads every .dbdump file belonging to dataPath
+// (see discoverPortableDataFiles) via the destination backend's own
+// bulk-insert API (LoadPortableData) -- not SQL text. A large table's
+// data lives in its own "<base>_<table>.dbdump" alongside the grouped
+// file dataPath itself names, so a single dbdump.DumpPortableData
+// invocation can produce several files that all need loading here.
+func restorePortableData(ctx context.Context, d dumper.Dumper, cfg *config.Config, dataPath string, tables []schema.Table) error {
+	files, err := discoverPortableDataFiles(dataPath, tables)
 	if err != nil {
-		return fmt.Errorf("open %s: %w", dataPath, err)
+		return fmt.Errorf("locate portable data files for %s: %w", dataPath, err)
 	}
-	defer f.Close()
+	if len(files) == 0 {
+		return fmt.Errorf("no portable data file found at or named after %s", dataPath)
+	}
 
-	fmt.Fprintf(os.Stderr, "loading portable data from %s (database %q)...\n", dataPath, cfg.Database)
+	fmt.Fprintf(os.Stderr, "loading portable data (%d file(s)) for database %q...\n", len(files), cfg.Database)
 	start := time.Now()
-	if err := d.LoadPortableData(ctx, cfg, f); err != nil {
-		return fmt.Errorf("load %s: %w", dataPath, err)
+	for _, path := range files {
+		if err := loadOnePortableDataFile(ctx, d, cfg, path); err != nil {
+			return err
+		}
 	}
 	fmt.Fprintf(os.Stderr, "done in %s\n", time.Since(start).Round(time.Millisecond))
 	return nil
+}
+
+func loadOnePortableDataFile(ctx context.Context, d dumper.Dumper, cfg *config.Config, path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", path, err)
+	}
+	defer f.Close()
+
+	fmt.Fprintf(os.Stderr, "  %s...\n", path)
+	if err := d.LoadPortableData(ctx, cfg, f); err != nil {
+		return fmt.Errorf("load %s: %w", path, err)
+	}
+	return nil
+}
+
+// discoverPortableDataFiles finds every .dbdump file DumpPortableData
+// may have written for one database dump: the grouped file at dataPath
+// itself (small tables' rows all in one file, per DumpPortableData's
+// doc) plus, for any table that was too large to fit in that group, its
+// own "<base>_<table>.dbdump" alongside it. When tables (the parsed
+// --schema's table list) is available, each expected per-table path is
+// checked directly; otherwise (a --data-only restore with no --schema)
+// the same directory is globbed by naming convention instead.
+func discoverPortableDataFiles(dataPath string, tables []schema.Table) ([]string, error) {
+	base := strings.TrimSuffix(dataPath, filepath.Ext(dataPath)) + ".dbdump"
+
+	var files []string
+	if _, err := os.Stat(base); err == nil {
+		files = append(files, base)
+	}
+
+	if len(tables) > 0 {
+		for _, t := range tables {
+			p := compress.InsertSuffix(base, t.Name)
+			if _, err := os.Stat(p); err == nil {
+				files = append(files, p)
+			}
+		}
+		return files, nil
+	}
+
+	matches, err := filepath.Glob(strings.TrimSuffix(base, ".dbdump") + "_*.dbdump")
+	if err != nil {
+		return nil, err
+	}
+	for _, m := range matches {
+		if m != base {
+			files = append(files, m)
+		}
+	}
+	return files, nil
 }
 
 type nativeEntry struct {
@@ -295,11 +362,11 @@ func parseRestoreArgs(args []string) (*restoreArgs, error) {
 	fs.StringVar(&schemaPath2, "s", "", "Alias for --schema")
 
 	var dataPath, dataPath2 string
-	fs.StringVar(&dataPath, "data", "", "Path to the .zip (native) or .dbdata (portable) produced by dbdump -do")
+	fs.StringVar(&dataPath, "data", "", "Path to the .zip (native) or .dbdump (portable) produced by dbdump -do")
 	fs.StringVar(&dataPath2, "d", "", "Alias for --data")
 
 	var database, database2 string
-	fs.StringVar(&database, "database", "", "Destination database name; required for a .dbdata-only restore (no --schema)")
+	fs.StringVar(&database, "database", "", "Destination database name; required for a .dbdump-only restore (no --schema)")
 	fs.StringVar(&database2, "db", "", "Alias for --database")
 
 	var fetchRetries, fetchRetries2 int
@@ -344,8 +411,8 @@ func parseRestoreArgs(args []string) (*restoreArgs, error) {
 	if ra.SchemaPath == "" && ra.DataPath == "" {
 		return nil, fmt.Errorf("pass --schema and/or --data")
 	}
-	if ra.DataPath != "" && !strings.HasSuffix(ra.DataPath, ".zip") && !strings.HasSuffix(ra.DataPath, ".dbdata") {
-		return nil, fmt.Errorf("--data must be a .zip (dbdump -do -fmt=native) or .dbdata (dbdump -do -fmt=portable) file, got %q", ra.DataPath)
+	if ra.DataPath != "" && !strings.HasSuffix(ra.DataPath, ".zip") && !strings.HasSuffix(ra.DataPath, ".dbdump") {
+		return nil, fmt.Errorf("--data must be a .zip (dbdump -do -fmt=native) or .dbdump (dbdump -do -fmt=portable) file, got %q", ra.DataPath)
 	}
 
 	return ra, nil
@@ -363,9 +430,16 @@ func firstNonEmptyString(vals ...string) string {
 func printRestoreUsage(fs *flag.FlagSet) {
 	fmt.Fprintf(os.Stderr, `dbdump restore - load a schema and/or data dump back into a database.
 Accepts either a same-engine dump (schema.sql + .zip, from -fmt=native) or
-an engine-neutral portable dump (.dbschema + .dbdata, from -fmt=portable) --
+an engine-neutral portable dump (.dbschema + .dbdump, from -fmt=portable) --
 --database-type/-dt chooses the destination for a portable restore, and
 doesn't need to match whatever engine the dump was taken from.
+
+A portable dump's --data may be more than one file: DumpPortableData groups
+small tables into one file at the given path and splits any table over
+--fetch-batch-size into its own "<base>_<table>.dbdump" alongside it. Point
+--data at the base path (or the grouped file itself) and every matching
+per-table file is discovered and loaded automatically -- nothing else to
+pass.
 
 Usage:
   dbdump restore -un=<username> -pw=<password> [--schema=<path>] [--data=<path>]
@@ -382,17 +456,18 @@ Flags:
   --schema, -s             Path to a schema.sql ("dbdump -so") or .dbschema
                            ("dbdump -so -fmt=portable"), applied first
   --data, -d               Path to the .zip ("dbdump -do -fmt=native", one
-                           <database>/<table>.native entry per table) or .dbdata
-                           ("dbdump -do -fmt=portable")
-  --database, -db          Destination database name; required for a .dbdata --data
+                           <database>/<table>.native entry per table) or .dbdump
+                           ("dbdump -do -fmt=portable"; see above for how a large
+                           table's own file is found alongside it)
+  --database, -db          Destination database name; required for a .dbdump --data
                            given without a --schema (the .dbschema is otherwise the
                            only place the database name comes from)
-  --fetch-retries, -fr     Retry attempts per table/statement on a transient network
-                           error (default 5)
+  --fetch-retries, -fr     Retry attempts per table/statement/chunk on a transient
+                           network error (default 5)
 
 At least one of --schema/--data is required; both may be given together. When
 both are given, they must both be same-engine (schema.sql/.zip) or both
-portable (.dbschema/.dbdata) -- not a mix.
+portable (.dbschema/.dbdump) -- not a mix.
 
 Examples:
   # Full restore: structure, then data (same engine as the dump)
@@ -405,10 +480,11 @@ Examples:
   dbdump restore -un=default -pw=secret --data=native_dump.zip
 
   # Portable restore onto a different engine than it was dumped from
+  # (loads talk.dbdump plus any talk_<table>.dbdump split out alongside it)
   dbdump restore -dt=postgres -un=postgres -pw=secret \
-    --schema=schema.dbschema --data=data.dbdata
+    --schema=talk.dbschema --data=talk.dbdump
 
   # Portable data-only restore (--database required, no --schema given)
-  dbdump restore -dt=postgres -un=postgres -pw=secret -db=analytics --data=data.dbdata
+  dbdump restore -dt=postgres -un=postgres -pw=secret -db=analytics --data=talk.dbdump
 `)
 }

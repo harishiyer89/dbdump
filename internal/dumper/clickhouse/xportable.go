@@ -15,9 +15,12 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"time"
 
+	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 	"github.com/shopspring/decimal"
 
+	"github.com/littlebitlabs/dbdump/internal/compress"
 	"github.com/littlebitlabs/dbdump/internal/config"
 	"github.com/littlebitlabs/dbdump/internal/portable"
 	"github.com/littlebitlabs/dbdump/internal/schema"
@@ -135,42 +138,135 @@ func (d *Dumper) DumpPortableSchema(ctx context.Context, w io.Writer, cfg *confi
 }
 
 // DumpPortableData writes cfg.Database's data in the neutral binary row
-// format.
-func (d *Dumper) DumpPortableData(ctx context.Context, w io.Writer, cfg *config.Config) error {
+// format. Tables at or under --fetch-batch-size are grouped into one
+// file at outputBase; a table over that threshold gets its own
+// "<base>_<table>.dbdump" instead, extracted via retried, key-paginated
+// chunks (mirroring writeDataChunked in data.go, built for the same
+// reason: a single unbounded query over a 100M+ row table risks
+// stalling past clickhouse-go's read timeout with no way to resume
+// other than restarting the whole table) -- so a billion-row table is
+// neither one unbroken query nor one huge file to move whole, and a
+// transient failure only costs that table's progress.
+func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *config.Config) ([]string, error) {
 	if d.conn == nil {
-		return fmt.Errorf("clickhouse: not connected")
+		return nil, fmt.Errorf("clickhouse: not connected")
 	}
 	tables, err := portableTables(ctx, d, cfg)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	columnsByTable, err := introspectColumnsPortable(ctx, d, cfg.Database)
 	if err != nil {
-		return fmt.Errorf("clickhouse: introspect columns: %w", err)
+		return nil, fmt.Errorf("clickhouse: introspect columns: %w", err)
 	}
 	schemaTables := toSchemaTables(tables, columnsByTable)
 
-	pw := portable.NewWriter(w)
+	outputBase = compress.EnsureExt(outputBase, ".dbdump")
+	chunkSize := cfg.FetchBatchSize
+	if chunkSize <= 0 {
+		chunkSize = defaultFetchBatchSize
+	}
+
+	var written []string
+	var group *portable.Writer
+	var groupFile io.WriteCloser
+	openGroup := func() error {
+		if group != nil {
+			return nil
+		}
+		wc, actualPath, err := compress.Open(outputBase, cfg.Compression)
+		if err != nil {
+			return fmt.Errorf("create %q: %w", outputBase, err)
+		}
+		group, groupFile = portable.NewWriter(wc), wc
+		written = append(written, actualPath)
+		return nil
+	}
+
 	for i, e := range tables {
 		cols := schemaTables[i].Columns
-		if err := pw.WriteTable(e.Name, cols); err != nil {
-			return fmt.Errorf("clickhouse: write table header for %s: %w", e.Name, err)
+
+		var rowCount uint64
+		countQuery := fmt.Sprintf("SELECT count() FROM %s.%s", quoteIdent(e.Database), quoteIdent(e.Name))
+		if err := d.conn.QueryRow(ctx, countQuery).Scan(&rowCount); err != nil {
+			return written, fmt.Errorf("clickhouse: count rows for %s: %w", e.Name, err)
 		}
-		rowCount, err := streamTableRows(ctx, d, pw, e, cols)
+
+		if rowCount <= uint64(chunkSize) {
+			if err := openGroup(); err != nil {
+				return written, err
+			}
+			n, err := dumpOneTablePortable(ctx, d, group, e, cols, cfg, chunkSize)
+			if err != nil {
+				return written, fmt.Errorf("clickhouse: stream data for %s: %w", e.Name, err)
+			}
+			fmt.Fprintf(os.Stderr, "  %s.%s: %d row(s)\n", e.Database, e.Name, n)
+			continue
+		}
+
+		tablePath := compress.InsertSuffix(outputBase, e.Name)
+		wc, actualPath, err := compress.Open(tablePath, cfg.Compression)
 		if err != nil {
-			return fmt.Errorf("clickhouse: stream data for %s: %w", e.Name, err)
+			return written, fmt.Errorf("create %q: %w", tablePath, err)
 		}
-		if err := pw.EndTable(); err != nil {
-			return err
+		pw := portable.NewWriter(wc)
+		n, err := dumpOneTablePortable(ctx, d, pw, e, cols, cfg, chunkSize)
+		if err != nil {
+			_ = wc.Close()
+			return written, fmt.Errorf("clickhouse: stream data for %s: %w", e.Name, err)
 		}
-		fmt.Fprintf(os.Stderr, "  %s.%s: %d row(s)\n", e.Database, e.Name, rowCount)
+		if err := pw.Close(); err != nil {
+			_ = wc.Close()
+			return written, err
+		}
+		if err := wc.Close(); err != nil {
+			return written, fmt.Errorf("finalize %q: %w", tablePath, err)
+		}
+		written = append(written, actualPath)
+		fmt.Fprintf(os.Stderr, "  %s.%s: %d row(s) -> %s\n", e.Database, e.Name, n, actualPath)
 	}
-	return pw.Close()
+
+	if group != nil {
+		if err := group.Close(); err != nil {
+			return written, err
+		}
+		if err := groupFile.Close(); err != nil {
+			return written, fmt.Errorf("finalize %q: %w", outputBase, err)
+		}
+	}
+	return written, nil
 }
 
-func streamTableRows(ctx context.Context, d *Dumper, pw *portable.Writer, e *entity, cols []schema.Column) (int, error) {
+// dumpOneTablePortable writes e's table header and rows to pw, using
+// retried key-range chunking when e has a usable sorting key, or a
+// single unchunked query otherwise (a keyless table -- Log-family
+// engines, an explicit ORDER BY tuple() -- has no column to paginate
+// by; it still lands in its own file if it's large, just without
+// mid-table retry).
+func dumpOneTablePortable(ctx context.Context, d *Dumper, pw *portable.Writer, e *entity, cols []schema.Column, cfg *config.Config, chunkSize int) (int, error) {
+	if err := pw.WriteTable(e.Name, cols); err != nil {
+		return 0, fmt.Errorf("write table header: %w", err)
+	}
+	keyExprs := splitTopLevelExpressions(e.SortingKey)
+	var n int
+	var err error
+	if len(keyExprs) > 0 {
+		n, err = streamTableRowsChunked(ctx, d, pw, e, cols, cfg, keyExprs, chunkSize)
+	} else {
+		n, err = streamTableRows(ctx, d.conn, pw, e, cols)
+	}
+	if err != nil {
+		return n, err
+	}
+	return n, pw.EndTable()
+}
+
+// streamTableRows fetches e's data in one unbounded query -- used for
+// tables small enough not to need chunking, and as the fallback for a
+// large table with no usable sorting key to paginate by.
+func streamTableRows(ctx context.Context, conn driver.Conn, pw *portable.Writer, e *entity, cols []schema.Column) (int, error) {
 	query := fmt.Sprintf("SELECT * FROM %s.%s", quoteIdent(e.Database), quoteIdent(e.Name))
-	rows, err := d.conn.Query(ctx, query)
+	rows, err := conn.Query(ctx, query)
 	if err != nil {
 		return 0, fmt.Errorf("select data: %w", err)
 	}
@@ -201,6 +297,115 @@ func streamTableRows(ctx context.Context, d *Dumper, pw *portable.Writer, e *ent
 		rowCount++
 	}
 	return rowCount, rows.Err()
+}
+
+// streamTableRowsChunked paginates e's data by keyExprs (its sorting
+// key), fetching one bounded chunk at a time into memory and only
+// writing it to pw once the chunk's read completes in full -- so a
+// failed attempt (retried after reconnecting) never leaves partial or
+// duplicate rows in pw's output. Mirrors writeDataChunked in data.go,
+// which established this exact pattern for the SQL-text dump path.
+func streamTableRowsChunked(ctx context.Context, d *Dumper, pw *portable.Writer, e *entity, cols []schema.Column, cfg *config.Config, keyExprs []string, chunkSize int) (int, error) {
+	maxAttempts := cfg.FetchRetries + 1
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+
+	var lastKeyValues []any
+	totalRows := 0
+
+	for {
+		var chunkRows [][]any
+		var newLastKeyValues []any
+		var chunkErr error
+
+		for attempt := 1; attempt <= maxAttempts; attempt++ {
+			chunkRows, newLastKeyValues, chunkErr = fetchChunkPortable(ctx, d.conn, e, len(cols), keyExprs, lastKeyValues, chunkSize)
+			if chunkErr == nil {
+				break
+			}
+			if attempt == maxAttempts || !isRetryableErr(chunkErr) {
+				break
+			}
+
+			backoff := time.Duration(1<<uint(attempt-1)) * time.Second
+			if backoff > 30*time.Second {
+				backoff = 30 * time.Second
+			}
+			time.Sleep(backoff)
+
+			if err := d.reconnect(ctx, cfg); err != nil {
+				return totalRows, fmt.Errorf("reconnect after fetch failure: %w", err)
+			}
+		}
+		if chunkErr != nil {
+			return totalRows, fmt.Errorf("fetch data (after %d row(s) already dumped): %w", totalRows, chunkErr)
+		}
+
+		for _, vals := range chunkRows {
+			if err := pw.WriteRow(cols, vals); err != nil {
+				return totalRows, err
+			}
+			totalRows++
+		}
+		lastKeyValues = newLastKeyValues
+
+		if len(chunkRows) < chunkSize {
+			break // a partial page means there's nothing left to fetch
+		}
+	}
+	return totalRows, nil
+}
+
+// fetchChunkPortable runs one bounded, key-paginated SELECT (via the
+// same buildChunkQuery used by the SQL-text dump path) and returns its
+// rows as canonical portable values, plus the pagination key values of
+// the last row scanned for use as the next chunk's lower bound.
+func fetchChunkPortable(ctx context.Context, conn driver.Conn, e *entity, numRealCols int, keyExprs []string, lastKeyValues []any, chunkSize int) (rows [][]any, newLastKeyValues []any, err error) {
+	query, args := buildChunkQuery(e, keyExprs, lastKeyValues, chunkSize)
+
+	res, err := conn.Query(ctx, query, args...)
+	if err != nil {
+		return nil, nil, fmt.Errorf("select data: %w", err)
+	}
+	defer res.Close()
+
+	columnTypes := res.ColumnTypes()
+	numKeyCols := len(keyExprs)
+	if len(columnTypes)-numKeyCols != numRealCols {
+		return nil, nil, fmt.Errorf("unexpected column count %d for %d pagination key expression(s)", len(columnTypes), numKeyCols)
+	}
+
+	scanTypes := make([]reflect.Type, len(columnTypes))
+	for i, ct := range columnTypes {
+		scanTypes[i] = ct.ScanType()
+	}
+
+	var lastVals []any
+	for res.Next() {
+		dest := make([]any, len(scanTypes))
+		for i, t := range scanTypes {
+			dest[i] = reflect.New(t).Interface()
+		}
+		if err := res.Scan(dest...); err != nil {
+			return rows, nil, fmt.Errorf("scan row %d: %w", len(rows)+1, err)
+		}
+
+		vals := make([]any, numRealCols)
+		for i := 0; i < numRealCols; i++ {
+			vals[i] = reflect.ValueOf(dest[i]).Elem().Interface()
+		}
+		rows = append(rows, vals)
+
+		lastVals = make([]any, numKeyCols)
+		for i := 0; i < numKeyCols; i++ {
+			lastVals[i] = reflect.ValueOf(dest[numRealCols+i]).Elem().Interface()
+		}
+	}
+	if err := res.Err(); err != nil {
+		return rows, nil, fmt.Errorf("iterate rows: %w", err)
+	}
+	return rows, lastVals, nil
 }
 
 // ApplyPortableSchema renders db into ClickHouse DDL and applies it.

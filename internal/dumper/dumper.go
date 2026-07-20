@@ -30,10 +30,20 @@ type Dumper interface {
 
 	// DumpPortableData writes cfg.Database's data (every hasData()-
 	// eligible table) in the engine-neutral binary row format
-	// (internal/portable) to w -- for --format=portable -do. Also
+	// (internal/portable), for --format=portable -do. Also
 	// destination-agnostic; a decoded value doesn't need to know its
 	// eventual destination to be represented losslessly.
-	DumpPortableData(ctx context.Context, w io.Writer, cfg *config.Config) error
+	//
+	// outputBase names the artifact (e.g. ".../dbdump_portable_<ts>.dbdump"),
+	// but this isn't necessarily the only file written: tables small
+	// enough to fit under --fetch-batch-size are grouped into one file at
+	// outputBase, while any table that needs chunked extraction gets its
+	// own "<base>_<table>.dbdump" alongside it -- both so a single huge
+	// table isn't one huge file to transfer whole, and so a chunk failure
+	// only costs that table's progress, not the rest of the database's.
+	// Returns every path actually written, in the same shape as
+	// DumpNative's zip-entry list.
+	DumpPortableData(ctx context.Context, outputBase string, cfg *config.Config) ([]string, error)
 
 	// ApplyPortableSchema renders db (deserialized from a
 	// --format=portable schema file) into this backend's own DDL and

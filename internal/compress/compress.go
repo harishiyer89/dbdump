@@ -76,6 +76,16 @@ func EnsureExt(path, ext string) string {
 	return path + ext
 }
 
+// InsertSuffix inserts "_<suffix>" before base's extension, so a name
+// derived from base (a per-database output file, a per-table split-out
+// file, ...) stays distinct and self-describing rather than colliding
+// with or shadowing the original.
+func InsertSuffix(base, suffix string) string {
+	ext := filepath.Ext(base)
+	stem := strings.TrimSuffix(base, ext)
+	return fmt.Sprintf("%s_%s%s", stem, suffix, ext)
+}
+
 type gzipWriteCloser struct {
 	gz *gzip.Writer
 	f  *os.File

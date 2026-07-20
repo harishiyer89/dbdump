@@ -11,9 +11,11 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/littlebitlabs/dbdump/internal/compress"
 	"github.com/littlebitlabs/dbdump/internal/config"
 	"github.com/littlebitlabs/dbdump/internal/portable"
 	"github.com/littlebitlabs/dbdump/internal/schema"
@@ -82,36 +84,125 @@ func (d *Dumper) DumpPortableSchema(ctx context.Context, w io.Writer, cfg *confi
 }
 
 // DumpPortableData writes cfg.Database's data in the neutral binary row
-// format.
-func (d *Dumper) DumpPortableData(ctx context.Context, w io.Writer, cfg *config.Config) error {
+// format. Tables at or under --fetch-batch-size are grouped into one
+// file at outputBase; a table over that threshold gets its own
+// "<base>_<table>.dbdump" instead, extracted via retried range-chunked
+// queries (reusing the same boundary computation as --format=native's
+// Postgres chunking) -- so a billion-row table is neither one unbroken
+// query nor one huge file to move whole, and a transient failure only
+// costs that table's progress.
+func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *config.Config) ([]string, error) {
 	conn, err := d.ensureDB(ctx, cfg.Database)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	tables, err := portableTables(ctx, conn, cfg.Database)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	schemaTables := toSchemaTables(tables)
 
-	pw := portable.NewWriter(w)
+	outputBase = compress.EnsureExt(outputBase, ".dbdump")
+	chunkSize := cfg.FetchBatchSize
+	if chunkSize <= 0 {
+		chunkSize = defaultFetchBatchSize
+	}
+
+	var written []string
+	var group *portable.Writer
+	var groupFile io.WriteCloser
+	openGroup := func() error {
+		if group != nil {
+			return nil
+		}
+		wc, actualPath, err := compress.Open(outputBase, cfg.Compression)
+		if err != nil {
+			return fmt.Errorf("create %q: %w", outputBase, err)
+		}
+		group, groupFile = portable.NewWriter(wc), wc
+		written = append(written, actualPath)
+		return nil
+	}
+
 	for i, e := range tables {
 		cols := schemaTables[i].Columns
-		if err := pw.WriteTable(e.Name, cols); err != nil {
-			return fmt.Errorf("postgres: write table header for %s: %w", e.Name, err)
+
+		var rowCount int64
+		countQuery := fmt.Sprintf("SELECT count(*) FROM %s", e.qualifiedName())
+		if err := conn.QueryRow(ctx, countQuery).Scan(&rowCount); err != nil {
+			return written, fmt.Errorf("postgres: count rows for %s: %w", e.qualifiedName(), err)
 		}
-		rowCount, err := streamTableRows(ctx, conn, pw, e, cols)
+
+		if rowCount <= int64(chunkSize) {
+			if err := openGroup(); err != nil {
+				return written, err
+			}
+			n, err := dumpOneTablePortable(ctx, conn, group, e, cols, cfg, rowCount, chunkSize)
+			if err != nil {
+				return written, fmt.Errorf("postgres: stream data for %s: %w", e.qualifiedName(), err)
+			}
+			fmt.Fprintf(os.Stderr, "  %s: %d row(s)\n", e.qualifiedName(), n)
+			continue
+		}
+
+		tablePath := compress.InsertSuffix(outputBase, e.Name)
+		wc, actualPath, err := compress.Open(tablePath, cfg.Compression)
 		if err != nil {
-			return fmt.Errorf("postgres: stream data for %s: %w", e.qualifiedName(), err)
+			return written, fmt.Errorf("create %q: %w", tablePath, err)
 		}
-		if err := pw.EndTable(); err != nil {
-			return err
+		pw := portable.NewWriter(wc)
+		n, err := dumpOneTablePortable(ctx, conn, pw, e, cols, cfg, rowCount, chunkSize)
+		if err != nil {
+			_ = wc.Close()
+			return written, fmt.Errorf("postgres: stream data for %s: %w", e.qualifiedName(), err)
 		}
-		fmt.Fprintf(os.Stderr, "  %s: %d row(s)\n", e.qualifiedName(), rowCount)
+		if err := pw.Close(); err != nil {
+			_ = wc.Close()
+			return written, err
+		}
+		if err := wc.Close(); err != nil {
+			return written, fmt.Errorf("finalize %q: %w", tablePath, err)
+		}
+		written = append(written, actualPath)
+		fmt.Fprintf(os.Stderr, "  %s: %d row(s) -> %s\n", e.qualifiedName(), n, actualPath)
 	}
-	return pw.Close()
+
+	if group != nil {
+		if err := group.Close(); err != nil {
+			return written, err
+		}
+		if err := groupFile.Close(); err != nil {
+			return written, fmt.Errorf("finalize %q: %w", outputBase, err)
+		}
+	}
+	return written, nil
 }
 
+// dumpOneTablePortable writes e's table header and rows to pw, using
+// retried range-chunking when e has a usable primary key, or a single
+// unchunked query otherwise (a table with no primary key has no column
+// to split ranges on; it still lands in its own file if it's large,
+// just without mid-table retry).
+func dumpOneTablePortable(ctx context.Context, conn *pgx.Conn, pw *portable.Writer, e *entity, cols []schema.Column, cfg *config.Config, rowCount int64, chunkSize int) (int, error) {
+	if err := pw.WriteTable(e.Name, cols); err != nil {
+		return 0, fmt.Errorf("write table header: %w", err)
+	}
+	var n int
+	var err error
+	if len(e.PrimaryKey) > 0 {
+		n, err = streamTableRowsChunked(ctx, conn, pw, e, cols, cfg, rowCount, chunkSize)
+	} else {
+		n, err = streamTableRows(ctx, conn, pw, e, cols)
+	}
+	if err != nil {
+		return n, err
+	}
+	return n, pw.EndTable()
+}
+
+// streamTableRows fetches e's data in one unbounded query -- used for
+// tables small enough not to need chunking, and as the fallback for a
+// large table with no primary key to split ranges on.
 func streamTableRows(ctx context.Context, conn *pgx.Conn, pw *portable.Writer, e *entity, cols []schema.Column) (int, error) {
 	query := fmt.Sprintf("SELECT * FROM %s", e.qualifiedName())
 	rows, err := conn.Query(ctx, query)
@@ -132,6 +223,111 @@ func streamTableRows(ctx context.Context, conn *pgx.Conn, pw *portable.Writer, e
 		rowCount++
 	}
 	return rowCount, rows.Err()
+}
+
+// streamTableRowsChunked splits e's data into non-overlapping ranges on
+// its primary key's leading column (same boundary computation as
+// --format=native's Postgres chunking -- pg_stats.histogram_bounds,
+// falling back to percentile_disc()), fetching one range at a time into
+// memory and only writing it to pw once the range's read completes in
+// full -- so a failed/retried range never leaves partial or duplicate
+// rows in pw's output.
+func streamTableRowsChunked(ctx context.Context, conn *pgx.Conn, pw *portable.Writer, e *entity, cols []schema.Column, cfg *config.Config, rowCount int64, chunkSize int) (int, error) {
+	splitColRaw := e.PrimaryKey[0] // multi-column keys: splitting on the leading column still partitions every row into exactly one range
+	splitCol := quoteIdent(splitColRaw)
+
+	numRanges := int(rowCount / int64(chunkSize))
+	if numRanges < 1 {
+		numRanges = 1
+	}
+	if numRanges > maxNativeRanges {
+		numRanges = maxNativeRanges
+	}
+	if numRanges == 1 {
+		return fetchRangePortable(ctx, conn, cfg, e, "", pw, cols)
+	}
+
+	fmt.Fprintf(os.Stderr, "\n  %s: computing %d range boundaries on %s...", e.qualifiedName(), numRanges-1, splitCol)
+	start := time.Now()
+	boundaries, err := computeRangeBoundaries(ctx, conn, e, splitColRaw, splitCol, numRanges)
+	if err != nil {
+		fmt.Fprintln(os.Stderr)
+		return 0, fmt.Errorf("compute range boundaries: %w", err)
+	}
+	fmt.Fprintf(os.Stderr, " done in %s\n", time.Since(start).Round(time.Millisecond))
+
+	predicates := buildRangePredicates(splitCol, boundaries)
+	totalRows := 0
+	for i, predicate := range predicates {
+		fmt.Fprintf(os.Stderr, "  %s: range %d/%d...", e.qualifiedName(), i+1, len(predicates))
+		rangeStart := time.Now()
+		n, err := fetchRangePortable(ctx, conn, cfg, e, predicate, pw, cols)
+		totalRows += n
+		if err != nil {
+			fmt.Fprintln(os.Stderr)
+			return totalRows, err
+		}
+		fmt.Fprintf(os.Stderr, " done in %s\n", time.Since(rangeStart).Round(time.Millisecond))
+	}
+	return totalRows, nil
+}
+
+// fetchRangePortable fetches one range's rows into memory and only
+// writes them to pw once the whole range succeeds, retrying (same
+// backoff as --format=native's Postgres range fetch) on failure with
+// the exact same (static) query.
+func fetchRangePortable(ctx context.Context, conn *pgx.Conn, cfg *config.Config, e *entity, predicate string, pw *portable.Writer, cols []schema.Column) (int, error) {
+	query := fmt.Sprintf("SELECT * FROM %s", e.qualifiedName())
+	if predicate != "" {
+		query += " WHERE " + predicate
+	}
+
+	maxAttempts := cfg.FetchRetries + 1
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+
+	var lastErr error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		rangeRows, err := fetchRangeRows(ctx, conn, query)
+		if err == nil {
+			for _, vals := range rangeRows {
+				if err := pw.WriteRow(cols, vals); err != nil {
+					return 0, err
+				}
+			}
+			return len(rangeRows), nil
+		}
+		lastErr = err
+		if attempt == maxAttempts {
+			return 0, fmt.Errorf("fetch range (attempt %d/%d): %w", attempt, maxAttempts, err)
+		}
+
+		backoff := time.Duration(1<<uint(attempt-1)) * time.Second
+		if backoff > 30*time.Second {
+			backoff = 30 * time.Second
+		}
+		time.Sleep(backoff)
+	}
+	return 0, lastErr
+}
+
+func fetchRangeRows(ctx context.Context, conn *pgx.Conn, query string) ([][]any, error) {
+	rows, err := conn.Query(ctx, query)
+	if err != nil {
+		return nil, fmt.Errorf("select data: %w", err)
+	}
+	defer rows.Close()
+
+	var out [][]any
+	for rows.Next() {
+		vals, err := rows.Values()
+		if err != nil {
+			return nil, fmt.Errorf("scan row %d: %w", len(out)+1, err)
+		}
+		out = append(out, vals)
+	}
+	return out, rows.Err()
 }
 
 // ApplyPortableSchema renders db into Postgres DDL and applies it.
