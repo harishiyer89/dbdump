@@ -34,11 +34,11 @@ type Dumper interface {
 	// destination-agnostic; a decoded value doesn't need to know its
 	// eventual destination to be represented losslessly.
 	//
-	// outputBase names the artifact (e.g. ".../dbdump_portable_<ts>.dbdump"),
+	// outputBase names the artifact (e.g. ".../dbdump_portable_<ts>.dbdata"),
 	// but this isn't necessarily the only file written: tables small
 	// enough to fit under --fetch-batch-size are grouped into one file at
 	// outputBase, while any table that needs chunked extraction gets its
-	// own "<base>_<table>.dbdump" alongside it -- both so a single huge
+	// own "<base>_<table>.dbdata" alongside it -- both so a single huge
 	// table isn't one huge file to transfer whole, and so a chunk failure
 	// only costs that table's progress, not the rest of the database's.
 	// Returns every path actually written, in the same shape as

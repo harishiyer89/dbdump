@@ -86,7 +86,7 @@ func (d *Dumper) DumpPortableSchema(ctx context.Context, w io.Writer, cfg *confi
 // DumpPortableData writes cfg.Database's data in the neutral binary row
 // format. Tables at or under --fetch-batch-size are grouped into one
 // file at outputBase; a table over that threshold gets its own
-// "<base>_<table>.dbdump" instead, extracted via retried range-chunked
+// "<base>_<table>.dbdata" instead, extracted via retried range-chunked
 // queries (reusing the same boundary computation as --format=native's
 // Postgres chunking) -- so a billion-row table is neither one unbroken
 // query nor one huge file to move whole, and a transient failure only
@@ -102,7 +102,7 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 	}
 	schemaTables := toSchemaTables(tables)
 
-	outputBase = compress.EnsureExt(outputBase, ".dbdump")
+	outputBase = compress.EnsureExt(outputBase, ".dbdata")
 	chunkSize := cfg.FetchBatchSize
 	if chunkSize <= 0 {
 		chunkSize = defaultFetchBatchSize
