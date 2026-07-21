@@ -463,15 +463,28 @@ func fetchRowsBuffered(ctx context.Context, conn driver.Conn, query string, numC
 	return rows, res.Err()
 }
 
+// portableSchemaDatabaseName picks which database ApplyPortableSchema
+// targets: cfg.Database (the destination `dbdr restore`'s -db flag may
+// have set, possibly different from wherever the dump was taken from)
+// takes precedence, falling back to db.Name -- the dump's own source
+// database -- only when cfg.Database was left unset.
+func portableSchemaDatabaseName(cfg *config.Config, db *schema.Database) string {
+	if cfg.Database != "" {
+		return cfg.Database
+	}
+	return db.Name
+}
+
 // ApplyPortableSchema renders db into ClickHouse DDL and applies it.
 func (d *Dumper) ApplyPortableSchema(ctx context.Context, cfg *config.Config, db *schema.Database) error {
-	if err := d.Exec(ctx, fmt.Sprintf("CREATE DATABASE IF NOT EXISTS %s", quoteIdent(db.Name))); err != nil {
-		return fmt.Errorf("clickhouse: create database %q: %w", db.Name, err)
+	dbName := portableSchemaDatabaseName(cfg, db)
+	if err := d.Exec(ctx, fmt.Sprintf("CREATE DATABASE IF NOT EXISTS %s", quoteIdent(dbName))); err != nil {
+		return fmt.Errorf("clickhouse: create database %q: %w", dbName, err)
 	}
 	for _, t := range db.Tables {
-		stmt := renderCreateTable(db.Name, t)
+		stmt := renderCreateTable(dbName, t)
 		if err := d.Exec(ctx, stmt); err != nil {
-			return fmt.Errorf("clickhouse: create table %s.%s: %w", db.Name, t.Name, err)
+			return fmt.Errorf("clickhouse: create table %s.%s: %w", dbName, t.Name, err)
 		}
 	}
 	return nil

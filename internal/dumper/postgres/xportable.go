@@ -359,13 +359,26 @@ func fetchRangeRows(ctx context.Context, conn *pgx.Conn, query string) ([][]any,
 	return out, rows.Err()
 }
 
+// portableSchemaDatabaseName picks which database ApplyPortableSchema
+// targets: cfg.Database (the destination `dbdr restore`'s -db flag may
+// have set, possibly different from wherever the dump was taken from)
+// takes precedence, falling back to db.Name -- the dump's own source
+// database -- only when cfg.Database was left unset.
+func portableSchemaDatabaseName(cfg *config.Config, db *schema.Database) string {
+	if cfg.Database != "" {
+		return cfg.Database
+	}
+	return db.Name
+}
+
 // ApplyPortableSchema renders db into Postgres DDL and applies it.
 func (d *Dumper) ApplyPortableSchema(ctx context.Context, cfg *config.Config, db *schema.Database) error {
+	dbName := portableSchemaDatabaseName(cfg, db)
 	// Mirrors Exec()'s own CREATE DATABASE handling: create it via the
 	// maintenance connection, treating "already exists" as success, then
 	// route everything else to a connection scoped to it.
-	if err := d.Exec(ctx, fmt.Sprintf("CREATE DATABASE %s", quoteIdent(db.Name))); err != nil {
-		return fmt.Errorf("postgres: create database %q: %w", db.Name, err)
+	if err := d.Exec(ctx, fmt.Sprintf("CREATE DATABASE %s", quoteIdent(dbName))); err != nil {
+		return fmt.Errorf("postgres: create database %q: %w", dbName, err)
 	}
 
 	seenSchemas := map[string]bool{"public": true}
