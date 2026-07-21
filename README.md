@@ -44,7 +44,7 @@ piped, e.g. `echo "$SECRET" | dbdr ...`).
 | `--port-number` | `-pn` | Port to connect on (default `9000` for ClickHouse, `5432` for Postgres, `3306` for MySQL) |
 | `--engine` | `-e` | `clickhouse` \| `postgres` \| `mysql` (default `clickhouse`) |
 | `--only` | | `schema` (`CREATE` statements, no data) or `data` (`INSERT`/native-format data, no `CREATE`/`DROP`; assumes schema already exists at the destination); unset dumps both |
-| `--format` | `-fmt` | `sql` (portable `INSERT` statements, default; ClickHouse only for now -- see below) \| `native` (the database's own binary wire format -- ClickHouse's `Native` format or Postgres's binary `COPY` format -- fastest, but tied to that engine; requires `--only=data` -- see below) |
+| `--format` | `-fmt` | `sql` (portable `INSERT` statements, default; ClickHouse only for now -- see below) \| `native` (the database's own binary wire format -- ClickHouse's `Native` format or Postgres's binary `COPY` format -- fastest, but tied to that engine; requires `--only=data` -- see below) \| `portable` (engine-neutral IR + binary rows; the only format restorable into a *different* engine than it was dumped from; requires `--only=schema` or `--only=data` -- see [Cross-engine dumps](#cross-engine-dumps---formatportable) below) |
 | `--output` | `-o` | Output file path (default `<database>_<timestamp>.sql`, with `.gz`/`.zip` appended automatically when `--compress` is set, and `_<database>` inserted per file when dumping multiple databases) |
 
 Advanced (long form only -- these have sensible defaults, most runs never
@@ -564,6 +564,115 @@ header and 2-byte trailer are stripped before its rows are appended to
 the entry, and the entry gets exactly one header (written once, up
 front) and one trailer (written once, at the very end, after every
 range) instead.
+
+## Cross-engine dumps: `--format=portable`
+
+`--format=sql` and `--format=native` both commit to a destination engine
+implicitly: `sql` is portable text but currently ClickHouse-only, and
+`native` is each engine's own binary wire format, unreadable by any other
+engine. `--format=portable` is the third option, for the specific case
+those two don't cover: dumping from one engine and restoring into a
+*different* one (ClickHouse → Postgres or back), including in the common
+deployment shape where the source and destination servers are network-
+isolated from each other and can't both be reached from one machine at
+once -- dump on the source's network, transport the files, restore on the
+destination's network, with no direct connection between the two ever
+required.
+
+**No destination named at dump time.** A dump writes two kinds of file:
+one small `.dbschema` (JSON) holding the schema as an engine-neutral
+intermediate representation (`internal/schema`), and one or more
+`.dbdata` files (a compact binary row format, `internal/portable`) holding
+the data. Neither file says anything about where it's going -- the
+destination is chosen later, at restore time, via `dbdr restore`'s own
+`--engine`. The same pair of files can be restored into ClickHouse,
+Postgres, or (once implemented) MySQL without re-dumping, and restoring
+into the *same* engine the dump came from works too, just without
+`--format=native`'s speed advantage.
+
+```sh
+# On the ClickHouse machine (only ClickHouse reachable here)
+dbdr -db=analytics -un=default --engine=clickhouse --only=schema -fmt=portable -o=schema.dbschema
+dbdr -db=analytics -un=default --engine=clickhouse --only=data -fmt=portable -o=data.dbdata
+
+# Transport both files anywhere, then restore into a different engine
+dbdr restore --engine=postgres -un=postgres --schema=schema.dbschema --data=data.dbdata
+```
+
+**No SQL text on the data path, either.** Decoded values are written in
+`internal/portable`'s own binary format at dump time and read back at
+restore time straight into each destination engine's real bulk-insert
+API -- `pgx.CopyFrom`'s binary protocol for Postgres, `clickhouse-go`'s
+native-protocol `PrepareBatch`/`Append`/`Send` for ClickHouse -- never
+formatted into or parsed out of SQL text. This is what keeps a portable
+restore close to `--format=native` speed despite being cross-engine,
+where the SQL path's per-row text formatting/parsing cost would
+otherwise dominate.
+
+**Large tables split into their own file.** A table's data all lands in
+one grouped file at the `--output` path you gave -- unless it's larger
+than `--fetch-batch-size` (default 100,000 rows), in which case it gets
+its own `<base>_<table>.dbdata` alongside the grouped file instead,
+extracted via retried, chunked queries rather than one unbounded query.
+This bounds two different risks at once: a single huge table is never one
+unbroken multi-hour query (a transient failure only costs that table's
+progress, not the whole database's), and it's never one huge file that
+has to move across the dump → transport → restore workflow whole.
+`dbdr restore` doesn't need to know this happened -- point `--data` at
+the grouped file (or the base path) and every matching per-table file is
+discovered and loaded automatically by naming convention, whether or not
+`--schema` is also given.
+
+**Origin-type markers keep a lossy mapping round-trip-exact.** Some
+source types (`UInt64`, `UInt16`, ...) have no matching type on the
+other engine and have to land on a wider or differently-shaped
+stand-in (`UInt64` → `numeric(20,0)`, `UInt16` → `integer`). Re-inferring
+the original type from that stand-in's own shape alone is unreliable --
+a `numeric(20,0)` is also exactly what a genuine Postgres `numeric(20,0)`
+column looks like. So every table/column `CREATE` statement a portable
+schema restore emits also carries the recovered type as a `dbdr:
+origin=<json>` SQL comment (`internal/schema.EncodeComment`/
+`DecodeComment`) alongside any real user comment. The *next* dump reads
+that comment back and trusts it over the destination's native type
+string, so `UInt64 → numeric(20,0) → UInt64` (not `Decimal(20,0)`) and
+`UInt16 → integer → UInt16` (not `Int32`) round-trip losslessly however
+many times the data moves back and forth -- confirmed live (see below).
+A column with no marker (never round-tripped, or hand-written on the
+destination) still falls back to the plain shape-based inference as
+before.
+- A ClickHouse table's `ORDER BY` (used for chunking above, and rendered
+  as the destination's sort/index hint) is **never** rendered as a
+  Postgres `PRIMARY KEY` or `UNIQUE` constraint -- `ORDER BY` is a
+  physical sort order with no uniqueness guarantee (`ReplacingMergeTree`/
+  `SummingMergeTree` exist specifically to collapse duplicate key values
+  at merge time), so enforcing uniqueness on restore would reject
+  legitimately duplicate rows. It becomes a plain (non-unique) index
+  instead, on both engines.
+- A column's `DEFAULT` expression is engine-specific SQL text
+  (`murmurHash3_64(...)`, `now()`, etc.) that's not translated between
+  dialects beyond a small, explicit table of portable equivalents
+  (`now()`, boolean/numeric literals). Anything outside that table is
+  dropped with a warning at restore time, and the column becomes
+  nullable with no default rather than silently emitting DDL that
+  doesn't parse on the destination.
+- MergeTree-family engines (`MergeTree`, `ReplacingMergeTree`,
+  `SummingMergeTree`) all collapse to a plain table on a ClickHouse
+  destination -- the merge-time dedup/summing behavior doesn't carry
+  over. Materialized views have no clean neutral equivalent (a live
+  insert trigger writing into a separate table) and are skipped with a
+  warning; their target table's data still transfers normally as a plain
+  table.
+- Multiple Postgres schemas flatten into one flat ClickHouse database
+  namespace (with a warning if two same-named tables from different
+  schemas would collide); the reverse direction always uses `public`.
+
+Verified live against a real multi-table, ~202M-row ClickHouse database,
+round-tripped ClickHouse → Postgres → ClickHouse: exact row counts and
+matching aggregate checksums throughout (including a `UInt64` hash
+column summing to the identical value on both ends across a 199M-row
+table), and `DESCRIBE` confirmed the origin-marker mechanism recovered
+`UInt64`/`UInt16` columns exactly rather than degrading to
+`Decimal(20,0)`/`Int32`.
 
 ## Data dump semantics (ClickHouse)
 

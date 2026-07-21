@@ -124,6 +124,7 @@ func introspectColumns(ctx context.Context, conn *pgx.Conn, entities []*entity) 
 		       format_type(a.atttypid, a.atttypmod),
 		       a.attnotnull,
 		       COALESCE(pg_get_expr(ad.adbin, ad.adrelid), ''),
+		       COALESCE(col_description(a.attrelid, a.attnum), ''),
 		       a.attidentity
 		FROM pg_attribute a
 		JOIN pg_class c ON c.oid = a.attrelid
@@ -141,7 +142,7 @@ func introspectColumns(ctx context.Context, conn *pgx.Conn, entities []*entity) 
 		var schema, name string
 		var col column
 		var identity string
-		if err := rows.Scan(&schema, &name, &col.Name, &col.Type, &col.NotNull, &col.Default, &identity); err != nil {
+		if err := rows.Scan(&schema, &name, &col.Name, &col.Type, &col.NotNull, &col.Default, &col.Comment, &identity); err != nil {
 			return fmt.Errorf("scan pg_attribute row: %w", err)
 		}
 		e, ok := byKey[schema+"."+name]

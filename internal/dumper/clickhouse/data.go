@@ -132,9 +132,17 @@ func writeDataChunked(ctx context.Context, d *Dumper, w io.Writer, e *entity, cf
 		totalRows += rowsInChunk
 		lastKeyValues = newLastKeyValues
 
-		if rowsInChunk < chunkSize {
-			break // a partial page means there's nothing left to fetch
+		if rowsInChunk == 0 {
+			break
 		}
+		// Deliberately NOT "rowsInChunk < chunkSize": a mid-stream
+		// connection hiccup can truncate a chunk's row stream without
+		// res.Err() ever surfacing an error, which would otherwise look
+		// identical to a legitimate short final page and silently stop
+		// the dump early -- losing however many rows were left. Only a
+		// genuinely empty page is a reliable end-of-table signal; a
+		// short-but-nonempty one still gets one more (correctly bounded,
+		// possibly empty) fetch to confirm.
 	}
 
 	if totalRows > 0 {
@@ -185,7 +193,7 @@ func fetchChunk(ctx context.Context, conn driver.Conn, buf *bytes.Buffer, e *ent
 		batch = batch[:0]
 	}
 
-	var lastVals []any
+	var lastDest []any // only the final row's scan destination is ever needed as the next chunk's cursor
 	for rows.Next() {
 		dest := make([]any, len(scanTypes))
 		for i, t := range scanTypes {
@@ -201,11 +209,7 @@ func fetchChunk(ctx context.Context, conn driver.Conn, buf *bytes.Buffer, e *ent
 		}
 		batch = append(batch, "("+strings.Join(vals, ",")+")")
 		rowCount++
-
-		lastVals = make([]any, numKeyCols)
-		for i := 0; i < numKeyCols; i++ {
-			lastVals[i] = reflect.ValueOf(dest[numRealCols+i]).Elem().Interface()
-		}
+		lastDest = dest
 
 		if len(batch) >= batchSize {
 			flush()
@@ -216,6 +220,13 @@ func fetchChunk(ctx context.Context, conn driver.Conn, buf *bytes.Buffer, e *ent
 	}
 	flush()
 
+	if lastDest == nil {
+		return rowCount, nil, nil
+	}
+	lastVals := make([]any, numKeyCols)
+	for i := 0; i < numKeyCols; i++ {
+		lastVals[i] = reflect.ValueOf(lastDest[numRealCols+i]).Elem().Interface()
+	}
 	return rowCount, lastVals, nil
 }
 

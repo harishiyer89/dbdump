@@ -98,6 +98,32 @@ func TestParse_DatabaseRequired(t *testing.T) {
 	}
 }
 
+// TestParse_PortAliasApplies guards against a regression where -pn (the
+// alias) was silently dropped in favor of only reading --port-number
+// (the long form), leaving cfg.Port at its per-engine default regardless
+// of what -pn was set to -- caught via live testing (a Postgres restore
+// connecting to the default port 5432 instead of the one actually
+// passed via -pn), not by any existing test.
+func TestParse_PortAliasApplies(t *testing.T) {
+	cfg, err := Parse([]string{"-db=analytics", "-un=default", "-pn=5547"})
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if cfg.Port != 5547 {
+		t.Errorf("Port = %d, want 5547 (from -pn)", cfg.Port)
+	}
+}
+
+func TestParse_PortLongFormApplies(t *testing.T) {
+	cfg, err := Parse([]string{"-db=analytics", "-un=default", "-port-number=5547"})
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if cfg.Port != 5547 {
+		t.Errorf("Port = %d, want 5547 (from --port-number)", cfg.Port)
+	}
+}
+
 func TestParse_SplitInsertSizeUnsetMeansSingleRowInserts(t *testing.T) {
 	cfg, err := Parse([]string{"-db=analytics", "-un=default"})
 	if err != nil {
@@ -138,6 +164,29 @@ func TestParse_DataOnlyAlone(t *testing.T) {
 	}
 	if cfg.SchemaOnly {
 		t.Error("expected SchemaOnly to remain false")
+	}
+}
+
+func TestParse_SchemaOnlyAlone(t *testing.T) {
+	cfg, err := Parse([]string{"-db=analytics", "-un=default", "-only=schema"})
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if !cfg.SchemaOnly {
+		t.Error("expected SchemaOnly to be true")
+	}
+	if cfg.DataOnly {
+		t.Error("expected DataOnly to remain false")
+	}
+}
+
+func TestParse_OnlyUnsetMeansBoth(t *testing.T) {
+	cfg, err := Parse([]string{"-db=analytics", "-un=default"})
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if cfg.SchemaOnly || cfg.DataOnly {
+		t.Errorf("expected both SchemaOnly and DataOnly to be false when --only is unset, got SchemaOnly=%v DataOnly=%v", cfg.SchemaOnly, cfg.DataOnly)
 	}
 }
 

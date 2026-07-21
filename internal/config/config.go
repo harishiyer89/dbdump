@@ -200,8 +200,8 @@ func Parse(args []string) (*Config, error) {
 		}
 	})
 
-	if port != 0 {
-		cfg.Port = port
+	if p := firstNonZeroInt(port2, port); p != 0 {
+		cfg.Port = p
 	}
 	cfg.HTTPPort = httpPort
 	if cfg.HTTPPort == 0 {
@@ -357,6 +357,15 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+func firstNonZeroInt(vals ...int) int {
+	for _, v := range vals {
+		if v != 0 {
+			return v
+		}
+	}
+	return 0
 }
 
 // printUsage prints dbdr's full help text, in three parts, in order:

@@ -40,10 +40,36 @@ func toInt64(v any) (int64, error) {
 	}
 	if n, ok := v.(pgtype.Numeric); ok {
 		i, err := n.Int64Value()
-		if err != nil {
-			return 0, err
+		if err == nil {
+			return i.Int64, nil
 		}
-		return i.Int64, nil
+		// Int64Value rejects anything above math.MaxInt64 -- but a
+		// numeric(20,0) column commonly holds a full unsigned 64-bit
+		// value (e.g. one that started life as a ClickHouse UInt64 hash
+		// column, recovered via an origin-type marker on dump-out; see
+		// schema.EncodeComment), which fits in a uint64 even though it
+		// doesn't fit in an int64. Extract the raw magnitude and bit-cast
+		// it the same way a genuine Go uint64 value already is above;
+		// decodeValue on the way back out reinterprets these bits as
+		// unsigned for a KindUint column, so no precision is lost.
+		//
+		// n's actual value is n.Int * 10^n.Exp, not just n.Int: Postgres's
+		// binary wire format represents a round number (e.g. one ending in
+		// "00") by omitting the trailing zero digit groups and recording a
+		// positive Exp instead, for compactness -- a numeric(20,0) column's
+		// Exp is only ever 0 when its magnitude happens to need every
+		// digit, not the common case (confirmed live: a UInt64 value came
+		// back as {124234835852570687 2 ...}, i.e. ...570687 * 100).
+		if n.Valid && !n.NaN && n.Int != nil && n.Exp >= 0 {
+			mag := new(big.Int).Set(n.Int)
+			if n.Exp > 0 {
+				mag.Mul(mag, new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(n.Exp)), nil))
+			}
+			if mag.IsUint64() {
+				return int64(mag.Uint64()), nil
+			}
+		}
+		return 0, err
 	}
 	return 0, fmt.Errorf("expected an integer, got %T", v)
 }

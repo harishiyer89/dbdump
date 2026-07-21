@@ -55,6 +55,14 @@ type Column struct {
 	Type     Type
 	Nullable bool
 	Default  *Expr `json:",omitempty"`
+
+	// Comment is the column's own, user-authored comment (if any) as
+	// introspected from the source -- with any dbdr origin-type marker
+	// (see EncodeComment/DecodeComment) already stripped out. It's kept
+	// separate from Type so a destination's own DDL renderer can restore
+	// the user's comment and re-embed a fresh marker without the two
+	// getting tangled together.
+	Comment string `json:",omitempty"`
 }
 
 // Table is one dumpable table.

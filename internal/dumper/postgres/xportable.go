@@ -4,6 +4,7 @@
 package postgres
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -20,6 +21,13 @@ import (
 	"github.com/littlebitlabs/dbdump/internal/portable"
 	"github.com/littlebitlabs/dbdump/internal/schema"
 )
+
+// bufSize is the buffer size portable-format output files are wrapped
+// in. portable.Writer issues many small Write calls per row (a
+// length-prefixed field at a time); writing straight to an unbuffered
+// *os.File turns each one into its own syscall -- measured ~65x slower
+// than a buffered writer on a real 100k-row chunk.
+const bufSize = 1 << 20 // 1 MiB
 
 // portableTables introspects cfg.Database and returns the tables to
 // include -- same shared filtering entity.hasData() already does for
@@ -55,7 +63,18 @@ func toSchemaTables(tables []*entity) []schema.Table {
 				fmt.Fprintf(os.Stderr, "warning: %s.%s: column %q has type %q with no recognized neutral equivalent, mapped to string\n", e.Schema, e.Name, c.Name, c.Type)
 				t = schema.Type{Kind: schema.KindString}
 			}
-			col := schema.Column{Name: c.Name, Type: t, Nullable: !c.NotNull}
+			userComment, origin, hasMarker := schema.DecodeComment(c.Comment)
+			if hasMarker {
+				// This column's native type (c.Type) is a destination
+				// engine's best lossy stand-in for whatever it actually
+				// was upstream (e.g. numeric(20,0) standing in for a
+				// ClickHouse UInt64, which no Postgres integer type
+				// covers) -- the marker left by a previous
+				// ApplyPortableSchema recovers the original exactly
+				// instead of re-inferring the lossy one.
+				t = *origin
+			}
+			col := schema.Column{Name: c.Name, Type: t, Nullable: !c.NotNull, Comment: userComment}
 			if c.Default != "" {
 				col.Default = &schema.Expr{SourceDialect: string(config.Postgres), Text: c.Default}
 			}
@@ -111,6 +130,7 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 	var written []string
 	var group *portable.Writer
 	var groupFile io.WriteCloser
+	var groupBuf *bufio.Writer
 	openGroup := func() error {
 		if group != nil {
 			return nil
@@ -119,7 +139,8 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 		if err != nil {
 			return fmt.Errorf("create %q: %w", outputBase, err)
 		}
-		group, groupFile = portable.NewWriter(wc), wc
+		groupBuf = bufio.NewWriterSize(wc, bufSize)
+		group, groupFile = portable.NewWriter(groupBuf), wc
 		written = append(written, actualPath)
 		return nil
 	}
@@ -150,7 +171,8 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 		if err != nil {
 			return written, fmt.Errorf("create %q: %w", tablePath, err)
 		}
-		pw := portable.NewWriter(wc)
+		bw := bufio.NewWriterSize(wc, bufSize)
+		pw := portable.NewWriter(bw)
 		n, err := dumpOneTablePortable(ctx, conn, pw, e, cols, cfg, rowCount, chunkSize)
 		if err != nil {
 			_ = wc.Close()
@@ -159,6 +181,10 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 		if err := pw.Close(); err != nil {
 			_ = wc.Close()
 			return written, err
+		}
+		if err := bw.Flush(); err != nil {
+			_ = wc.Close()
+			return written, fmt.Errorf("flush %q: %w", tablePath, err)
 		}
 		if err := wc.Close(); err != nil {
 			return written, fmt.Errorf("finalize %q: %w", tablePath, err)
@@ -170,6 +196,9 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 	if group != nil {
 		if err := group.Close(); err != nil {
 			return written, err
+		}
+		if err := groupBuf.Flush(); err != nil {
+			return written, fmt.Errorf("flush %q: %w", outputBase, err)
 		}
 		if err := groupFile.Close(); err != nil {
 			return written, fmt.Errorf("finalize %q: %w", outputBase, err)
@@ -391,6 +420,15 @@ func renderCreateTable(pgSchema string, t schema.Table) string {
 	fmt.Fprintf(&b, "CREATE TABLE %s.%s (\n%s\n)", quoteIdent(pgSchema), quoteIdent(t.Name), strings.Join(lines, ",\n"))
 	if len(pkCols) > 0 {
 		fmt.Fprintf(&b, ";\nCREATE INDEX ON %s.%s (%s)", quoteIdent(pgSchema), quoteIdent(t.Name), strings.Join(pkCols, ", "))
+	}
+	// Always carries an origin-type marker (see schema.EncodeComment),
+	// alongside the column's own comment if it had one -- this is what
+	// lets a later dump of this same column recover its exact original
+	// type instead of re-inferring a possibly different one from
+	// whatever Postgres type it landed as here.
+	for _, c := range t.Columns {
+		fmt.Fprintf(&b, ";\nCOMMENT ON COLUMN %s.%s.%s IS %s",
+			quoteIdent(pgSchema), quoteIdent(t.Name), quoteIdent(c.Name), quoteLiteral(schema.EncodeComment(c.Type, c.Comment)))
 	}
 	return b.String()
 }

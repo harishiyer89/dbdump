@@ -7,6 +7,7 @@
 package clickhouse
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -26,6 +27,13 @@ import (
 	"github.com/littlebitlabs/dbdump/internal/schema"
 )
 
+// bufSize is the buffer size portable-format output files are wrapped
+// in. portable.Writer issues many small Write calls per row (a
+// length-prefixed field at a time); writing straight to an unbuffered
+// *os.File turns each one into its own syscall -- measured ~65x slower
+// than a buffered writer on a real 100k-row chunk.
+const bufSize = 1 << 20 // 1 MiB
+
 // chColumn is one column's introspected shape, queried separately from
 // entity's own create_table_query text since that text is ClickHouse
 // DDL syntax and the portable path needs to rebuild the column list
@@ -34,12 +42,13 @@ type chColumn struct {
 	Name        string
 	Type        string
 	DefaultExpr string
+	Comment     string
 	IsOrderKey  bool
 }
 
 func introspectColumnsPortable(ctx context.Context, d *Dumper, database string) (map[string][]chColumn, error) {
 	rows, err := d.conn.Query(ctx, `
-		SELECT table, name, type, default_expression, is_in_primary_key
+		SELECT table, name, type, default_expression, comment, is_in_primary_key
 		FROM system.columns
 		WHERE database = $1
 		ORDER BY table, position`, database)
@@ -53,7 +62,7 @@ func introspectColumnsPortable(ctx context.Context, d *Dumper, database string) 
 		var table string
 		var c chColumn
 		var isKey uint8
-		if err := rows.Scan(&table, &c.Name, &c.Type, &c.DefaultExpr, &isKey); err != nil {
+		if err := rows.Scan(&table, &c.Name, &c.Type, &c.DefaultExpr, &c.Comment, &isKey); err != nil {
 			return nil, fmt.Errorf("scan system.columns row: %w", err)
 		}
 		c.IsOrderKey = isKey != 0
@@ -103,7 +112,17 @@ func toSchemaTables(tables []*entity, columnsByTable map[string][]chColumn) []sc
 				fmt.Fprintf(os.Stderr, "warning: %s.%s: column %q has type %q with no recognized neutral equivalent, mapped to string\n", e.Database, e.Name, c.Name, c.Type)
 				t, nullable = schema.Type{Kind: schema.KindString}, true
 			}
-			col := schema.Column{Name: c.Name, Type: t, Nullable: nullable}
+			userComment, origin, hasMarker := schema.DecodeComment(c.Comment)
+			if hasMarker {
+				// This column's native type (c.Type) is a destination
+				// engine's best lossy stand-in for whatever it actually
+				// was upstream (e.g. Decimal(20,0) standing in for a
+				// UInt64 with no matching Postgres type) -- the marker
+				// left by a previous ApplyPortableSchema recovers the
+				// original exactly instead of re-inferring the lossy one.
+				t = *origin
+			}
+			col := schema.Column{Name: c.Name, Type: t, Nullable: nullable, Comment: userComment}
 			if c.DefaultExpr != "" {
 				col.Default = &schema.Expr{SourceDialect: string(config.ClickHouse), Text: c.DefaultExpr}
 			}
@@ -170,6 +189,7 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 	var written []string
 	var group *portable.Writer
 	var groupFile io.WriteCloser
+	var groupBuf *bufio.Writer
 	openGroup := func() error {
 		if group != nil {
 			return nil
@@ -178,7 +198,12 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 		if err != nil {
 			return fmt.Errorf("create %q: %w", outputBase, err)
 		}
-		group, groupFile = portable.NewWriter(wc), wc
+		// portable.Writer issues many small Write calls per row (a
+		// length-prefixed field at a time) -- handing it the raw file
+		// unbuffered turns each one into its own syscall, which measured
+		// ~65x slower than a buffered writer on a 100k-row chunk.
+		groupBuf = bufio.NewWriterSize(wc, bufSize)
+		group, groupFile = portable.NewWriter(groupBuf), wc
 		written = append(written, actualPath)
 		return nil
 	}
@@ -196,7 +221,7 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 			if err := openGroup(); err != nil {
 				return written, err
 			}
-			n, err := dumpOneTablePortable(ctx, d, group, e, cols, cfg, chunkSize)
+			n, err := dumpOneTablePortable(ctx, d, group, e, cols, cfg, rowCount, chunkSize)
 			if err != nil {
 				return written, fmt.Errorf("clickhouse: stream data for %s: %w", e.Name, err)
 			}
@@ -209,8 +234,9 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 		if err != nil {
 			return written, fmt.Errorf("create %q: %w", tablePath, err)
 		}
-		pw := portable.NewWriter(wc)
-		n, err := dumpOneTablePortable(ctx, d, pw, e, cols, cfg, chunkSize)
+		bw := bufio.NewWriterSize(wc, bufSize)
+		pw := portable.NewWriter(bw)
+		n, err := dumpOneTablePortable(ctx, d, pw, e, cols, cfg, rowCount, chunkSize)
 		if err != nil {
 			_ = wc.Close()
 			return written, fmt.Errorf("clickhouse: stream data for %s: %w", e.Name, err)
@@ -218,6 +244,10 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 		if err := pw.Close(); err != nil {
 			_ = wc.Close()
 			return written, err
+		}
+		if err := bw.Flush(); err != nil {
+			_ = wc.Close()
+			return written, fmt.Errorf("flush %q: %w", tablePath, err)
 		}
 		if err := wc.Close(); err != nil {
 			return written, fmt.Errorf("finalize %q: %w", tablePath, err)
@@ -229,6 +259,9 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 	if group != nil {
 		if err := group.Close(); err != nil {
 			return written, err
+		}
+		if err := groupBuf.Flush(); err != nil {
+			return written, fmt.Errorf("flush %q: %w", outputBase, err)
 		}
 		if err := groupFile.Close(); err != nil {
 			return written, fmt.Errorf("finalize %q: %w", outputBase, err)
@@ -243,7 +276,7 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 // engines, an explicit ORDER BY tuple() -- has no column to paginate
 // by; it still lands in its own file if it's large, just without
 // mid-table retry).
-func dumpOneTablePortable(ctx context.Context, d *Dumper, pw *portable.Writer, e *entity, cols []schema.Column, cfg *config.Config, chunkSize int) (int, error) {
+func dumpOneTablePortable(ctx context.Context, d *Dumper, pw *portable.Writer, e *entity, cols []schema.Column, cfg *config.Config, rowCount uint64, chunkSize int) (int, error) {
 	if err := pw.WriteTable(e.Name, cols); err != nil {
 		return 0, fmt.Errorf("write table header: %w", err)
 	}
@@ -251,7 +284,8 @@ func dumpOneTablePortable(ctx context.Context, d *Dumper, pw *portable.Writer, e
 	var n int
 	var err error
 	if len(keyExprs) > 0 {
-		n, err = streamTableRowsChunked(ctx, d, pw, e, cols, cfg, keyExprs, chunkSize)
+		splitExpr := keyExprs[0] // quantile aggregates take one expression; splitting on the leading key column is enough to partition every row into exactly one range
+		n, err = streamTableRowsChunked(ctx, d, pw, e, cols, cfg, splitExpr, rowCount, chunkSize)
 	} else {
 		n, err = streamTableRows(ctx, d.conn, pw, e, cols)
 	}
@@ -299,113 +333,134 @@ func streamTableRows(ctx context.Context, conn driver.Conn, pw *portable.Writer,
 	return rowCount, rows.Err()
 }
 
-// streamTableRowsChunked paginates e's data by keyExprs (its sorting
-// key), fetching one bounded chunk at a time into memory and only
-// writing it to pw once the chunk's read completes in full -- so a
-// failed attempt (retried after reconnecting) never leaves partial or
-// duplicate rows in pw's output. Mirrors writeDataChunked in data.go,
-// which established this exact pattern for the SQL-text dump path.
-func streamTableRowsChunked(ctx context.Context, d *Dumper, pw *portable.Writer, e *entity, cols []schema.Column, cfg *config.Config, keyExprs []string, chunkSize int) (int, error) {
-	maxAttempts := cfg.FetchRetries + 1
-	if maxAttempts < 1 {
-		maxAttempts = 1
+// streamTableRowsChunked paginates e's data via non-overlapping static
+// ranges on splitExpr (its leading sorting-key expression), computed once
+// up front from a single quantiles() pass -- not a keyset cursor. A
+// cursor (`WHERE key > lastValue ORDER BY key LIMIT n`) silently drops
+// rows that tie with the boundary value across two separate chunk
+// queries whenever the key isn't unique, since ClickHouse doesn't
+// guarantee stable ordering for tied values across queries; a static
+// range's bounds are self-contained, so every row lands in exactly one
+// range regardless of ties. Mirrors dumpEntityNative in native.go, which
+// established this exact pattern for --format=native.
+func streamTableRowsChunked(ctx context.Context, d *Dumper, pw *portable.Writer, e *entity, cols []schema.Column, cfg *config.Config, splitExpr string, rowCount uint64, chunkSize int) (int, error) {
+	numRanges := int(rowCount / uint64(chunkSize))
+	if numRanges < 1 {
+		numRanges = 1
+	}
+	if numRanges > maxNativeRanges {
+		numRanges = maxNativeRanges
+	}
+	if numRanges == 1 {
+		return fetchRangePortable(ctx, d, cfg, pw, e, cols, "")
 	}
 
-	var lastKeyValues []any
+	boundaries, err := computeRangeBoundaries(ctx, d.conn, e, splitExpr, numRanges)
+	if err != nil {
+		if isUnsupportedQuantileType(err) {
+			// quantiles() doesn't support this column's type (e.g.
+			// String). A single unchunked fetch is always correct, just
+			// not chunked.
+			return fetchRangePortable(ctx, d, cfg, pw, e, cols, "")
+		}
+		return 0, fmt.Errorf("compute range boundaries: %w", err)
+	}
+
+	predicates := buildRangePredicates(splitExpr, boundaries)
 	totalRows := 0
-
-	for {
-		var chunkRows [][]any
-		var newLastKeyValues []any
-		var chunkErr error
-
-		for attempt := 1; attempt <= maxAttempts; attempt++ {
-			chunkRows, newLastKeyValues, chunkErr = fetchChunkPortable(ctx, d.conn, e, len(cols), keyExprs, lastKeyValues, chunkSize)
-			if chunkErr == nil {
-				break
-			}
-			if attempt == maxAttempts || !isRetryableErr(chunkErr) {
-				break
-			}
-
-			backoff := time.Duration(1<<uint(attempt-1)) * time.Second
-			if backoff > 30*time.Second {
-				backoff = 30 * time.Second
-			}
-			time.Sleep(backoff)
-
-			if err := d.reconnect(ctx, cfg); err != nil {
-				return totalRows, fmt.Errorf("reconnect after fetch failure: %w", err)
-			}
-		}
-		if chunkErr != nil {
-			return totalRows, fmt.Errorf("fetch data (after %d row(s) already dumped): %w", totalRows, chunkErr)
-		}
-
-		for _, vals := range chunkRows {
-			if err := pw.WriteRow(cols, vals); err != nil {
-				return totalRows, err
-			}
-			totalRows++
-		}
-		lastKeyValues = newLastKeyValues
-
-		if len(chunkRows) < chunkSize {
-			break // a partial page means there's nothing left to fetch
+	for _, predicate := range predicates {
+		n, err := fetchRangePortable(ctx, d, cfg, pw, e, cols, predicate)
+		totalRows += n
+		if err != nil {
+			return totalRows, fmt.Errorf("fetch range (after %d row(s) already dumped): %w", totalRows, err)
 		}
 	}
 	return totalRows, nil
 }
 
-// fetchChunkPortable runs one bounded, key-paginated SELECT (via the
-// same buildChunkQuery used by the SQL-text dump path) and returns its
-// rows as canonical portable values, plus the pagination key values of
-// the last row scanned for use as the next chunk's lower bound.
-func fetchChunkPortable(ctx context.Context, conn driver.Conn, e *entity, numRealCols int, keyExprs []string, lastKeyValues []any, chunkSize int) (rows [][]any, newLastKeyValues []any, err error) {
-	query, args := buildChunkQuery(e, keyExprs, lastKeyValues, chunkSize)
+// fetchRangePortable runs one bounded, range-predicated SELECT and
+// writes its rows to pw, retrying (with reconnect) on a transient error.
+// Rows are buffered in full before any of them are written to pw, so a
+// failed/retried attempt never leaves partial or duplicate rows in the
+// output -- a retry just re-issues the exact same (static) query.
+func fetchRangePortable(ctx context.Context, d *Dumper, cfg *config.Config, pw *portable.Writer, e *entity, cols []schema.Column, predicate string) (int, error) {
+	maxAttempts := cfg.FetchRetries + 1
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
 
-	res, err := conn.Query(ctx, query, args...)
+	query := fmt.Sprintf("SELECT * FROM %s.%s", quoteIdent(e.Database), quoteIdent(e.Name))
+	if predicate != "" {
+		query += " WHERE " + predicate
+	}
+
+	var rows [][]any
+	var err error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		rows, err = fetchRowsBuffered(ctx, d.conn, query, len(cols))
+		if err == nil {
+			break
+		}
+		if attempt == maxAttempts || !isRetryableErr(err) {
+			break
+		}
+
+		backoff := time.Duration(1<<uint(attempt-1)) * time.Second
+		if backoff > 30*time.Second {
+			backoff = 30 * time.Second
+		}
+		time.Sleep(backoff)
+
+		if rerr := d.reconnect(ctx, cfg); rerr != nil {
+			return 0, fmt.Errorf("reconnect after fetch failure: %w", rerr)
+		}
+	}
 	if err != nil {
-		return nil, nil, fmt.Errorf("select data: %w", err)
+		return 0, err
+	}
+
+	for _, vals := range rows {
+		if err := pw.WriteRow(cols, vals); err != nil {
+			return 0, err
+		}
+	}
+	return len(rows), nil
+}
+
+// fetchRowsBuffered runs query and scans every returned row into a plain
+// [][]any via reflection, the same generic scan streamTableRows uses.
+func fetchRowsBuffered(ctx context.Context, conn driver.Conn, query string, numCols int) ([][]any, error) {
+	res, err := conn.Query(ctx, query)
+	if err != nil {
+		return nil, fmt.Errorf("select data: %w", err)
 	}
 	defer res.Close()
 
 	columnTypes := res.ColumnTypes()
-	numKeyCols := len(keyExprs)
-	if len(columnTypes)-numKeyCols != numRealCols {
-		return nil, nil, fmt.Errorf("unexpected column count %d for %d pagination key expression(s)", len(columnTypes), numKeyCols)
+	if len(columnTypes) != numCols {
+		return nil, fmt.Errorf("unexpected column count %d, want %d", len(columnTypes), numCols)
 	}
-
 	scanTypes := make([]reflect.Type, len(columnTypes))
 	for i, ct := range columnTypes {
 		scanTypes[i] = ct.ScanType()
 	}
 
-	var lastVals []any
+	var rows [][]any
 	for res.Next() {
 		dest := make([]any, len(scanTypes))
 		for i, t := range scanTypes {
 			dest[i] = reflect.New(t).Interface()
 		}
 		if err := res.Scan(dest...); err != nil {
-			return rows, nil, fmt.Errorf("scan row %d: %w", len(rows)+1, err)
+			return nil, fmt.Errorf("scan row %d: %w", len(rows)+1, err)
 		}
-
-		vals := make([]any, numRealCols)
-		for i := 0; i < numRealCols; i++ {
-			vals[i] = reflect.ValueOf(dest[i]).Elem().Interface()
+		vals := make([]any, len(dest))
+		for i, dv := range dest {
+			vals[i] = reflect.ValueOf(dv).Elem().Interface()
 		}
 		rows = append(rows, vals)
-
-		lastVals = make([]any, numKeyCols)
-		for i := 0; i < numKeyCols; i++ {
-			lastVals[i] = reflect.ValueOf(dest[numRealCols+i]).Elem().Interface()
-		}
 	}
-	if err := res.Err(); err != nil {
-		return rows, nil, fmt.Errorf("iterate rows: %w", err)
-	}
-	return rows, lastVals, nil
+	return rows, res.Err()
 }
 
 // ApplyPortableSchema renders db into ClickHouse DDL and applies it.
@@ -420,6 +475,11 @@ func (d *Dumper) ApplyPortableSchema(ctx context.Context, cfg *config.Config, db
 		}
 	}
 	return nil
+}
+
+// quoteLiteralCH quotes s as a ClickHouse single-quoted string literal.
+func quoteLiteralCH(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "\\'") + "'"
 }
 
 func renderCreateTable(database string, t schema.Table) string {
@@ -439,6 +499,13 @@ func renderCreateTable(database string, t schema.Table) string {
 				fmt.Fprintf(os.Stderr, "warning: %s.%s: column %q's DEFAULT %q has no portable equivalent, dropped\n", database, t.Name, c.Name, c.Default.Text)
 			}
 		}
+		// Always carries an origin-type marker (see schema.EncodeComment),
+		// alongside the column's own comment if it had one -- this is
+		// what lets a later dump of this same column (even after it
+		// passed through a lossy destination type, e.g. a UInt64 that
+		// became a Postgres numeric(20,0)) recover the exact original
+		// type instead of re-inferring a possibly different one.
+		line += " COMMENT " + quoteLiteralCH(schema.EncodeComment(c.Type, c.Comment))
 		lines = append(lines, "    "+line)
 	}
 

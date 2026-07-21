@@ -25,6 +25,7 @@ type column struct {
 	Type    string // format_type() result, e.g. "integer", "character varying(64)"
 	NotNull bool
 	Default string // pg_get_expr() result; "" if the column has no default
+	Comment string // col_description() result; "" if the column has no comment
 
 	// Identity is "ALWAYS", "BY DEFAULT", or "" (not an identity column;
 	// a plain nextval() default, if any, is in Default instead). Mirrors
