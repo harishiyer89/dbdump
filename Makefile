@@ -25,4 +25,4 @@ tidy:
 	@go mod tidy
 
 run:
-	@go run ./cmd/dbdump $(ARGS)
+	@go run ./cmd/dbdr $(ARGS)

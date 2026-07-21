@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Cross-compiles the dbdump binary for every supported platform.
+# Cross-compiles the dbdr binary for every supported platform.
 #
 # Usage:
 #   scripts/build.sh              # build all platforms into dist/
@@ -18,7 +18,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 MODULE="github.com/littlebitlabs/dbdump"
-BIN_NAME="dbdump"
+BIN_NAME="dbdr"
 OUT_DIR="${OUT_DIR:-dist}"
 
 LOCAL_ONLY=false
@@ -70,7 +70,7 @@ if [[ "$LOCAL_ONLY" == true ]]; then
 	PLATFORMS=("$(go env GOOS)/$(go env GOARCH)")
 fi
 
-echo "dbdump build: version=${VERSION} commit=${COMMIT} date=${DATE}"
+echo "dbdr build: version=${VERSION} commit=${COMMIT} date=${DATE}"
 echo "targets: ${PLATFORMS[*]}"
 echo
 
