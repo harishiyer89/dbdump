@@ -22,6 +22,7 @@ type restoreArgs struct {
 	Hostname     string
 	Port         int
 	HTTPPort     int
+	TLS          config.TLS
 	Username     string
 	DatabaseType config.DatabaseType
 
@@ -52,6 +53,7 @@ func runRestore(args []string) error {
 		Hostname:     rargs.Hostname,
 		Port:         rargs.Port,
 		HTTPPort:     rargs.HTTPPort,
+		TLS:          rargs.TLS,
 		Username:     rargs.Username,
 		Password:     password,
 		DatabaseType: rargs.DatabaseType,
@@ -350,11 +352,13 @@ func parseRestoreArgs(args []string) (*restoreArgs, error) {
 	fs.StringVar(&hostname2, "hn", "", "Alias for --hostname")
 
 	var port, port2 int
-	fs.IntVar(&port, "port-number", 0, "Port to connect on (default depends on --engine: 9000 clickhouse, 5432 postgres, 3306 mysql)")
+	fs.IntVar(&port, "port-number", 0, "Port to connect on (default depends on --engine and --tls: clickhouse 9440 with TLS, 9000 without; postgres 5432; mysql 3306)")
 	fs.IntVar(&port2, "pn", 0, "Alias for --port-number")
 
 	var httpPort int
-	fs.IntVar(&httpPort, "http-port", 8123, "HTTP port (used to load --data)")
+	fs.IntVar(&httpPort, "http-port", 0, "HTTP(S) port, used to load --data (default 8443 with TLS, 8123 with --tls=disable)")
+
+	resolveTLS := config.RegisterTLSFlags(fs)
 
 	var username, username2 string
 	fs.StringVar(&username, "username", "", "Username to connect with (required)")
@@ -400,10 +404,17 @@ func parseRestoreArgs(args []string) (*restoreArgs, error) {
 	if port2 != 0 {
 		ra.Port = port2
 	}
+	var err error
+	if ra.TLS, err = resolveTLS(); err != nil {
+		return nil, err
+	}
 	if ra.Port == 0 {
-		ra.Port = config.DefaultPort(ra.DatabaseType)
+		ra.Port = config.DefaultPort(ra.DatabaseType, ra.TLS.Enabled())
 	}
 	ra.HTTPPort = httpPort
+	if ra.HTTPPort == 0 {
+		ra.HTTPPort = config.DefaultHTTPPort(ra.TLS.Enabled())
+	}
 
 	if ra.Username == "" {
 		return nil, fmt.Errorf("--username (or -un) is required")
@@ -450,9 +461,15 @@ Usage:
 
 Flags:
   --hostname, -hn          Host/IP of the database server (default "localhost")
-  --port-number, -pn       Port to connect on (default depends on --engine: 9000,
-                           5432 or 3306)
-  --http-port              HTTP port, used to load --data (default 8123)
+  --port-number, -pn       Port to connect on (default depends on --engine and --tls:
+                           ClickHouse 9440 with TLS, 9000 without; Postgres 5432)
+  --http-port              HTTP(S) port, used to load --data (default 8443 with TLS,
+                           8123 with --tls=disable)
+  --tls                    verify-full (encrypt and verify the server certificate;
+                           default) | require (encrypt, don't verify) | disable (plain
+                           text: the password and all data are readable on the network)
+  --tls-ca                 PEM file of CAs to trust (default: the system trust store)
+  --tls-server-name        Name to verify the certificate against, if not --hostname
   --engine, -e             clickhouse | postgres | mysql (default "clickhouse")
                            For a portable restore, this is the destination -- it can
                            differ from whichever engine produced the dump.

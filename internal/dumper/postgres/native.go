@@ -45,6 +45,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/harishiyer89/dbdump/internal/compress"
 	"github.com/harishiyer89/dbdump/internal/config"
 )
 
@@ -86,7 +87,7 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 
 	ordered, _ := topoSort(entities)
 
-	f, err := os.Create(zipPath)
+	f, err := compress.CreatePrivate(zipPath)
 	if err != nil {
 		return nil, fmt.Errorf("create %q: %w", zipPath, err)
 	}

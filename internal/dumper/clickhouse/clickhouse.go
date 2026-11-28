@@ -37,15 +37,12 @@ func (d *Dumper) Connect(ctx context.Context, cfg *config.Config) error {
 		authDatabase = "default"
 	}
 
-	conn, err := ch.Open(&ch.Options{
-		Addr: []string{fmt.Sprintf("%s:%d", cfg.Hostname, cfg.Port)},
-		Auth: ch.Auth{
-			Database: authDatabase,
-			Username: cfg.Username,
-			Password: cfg.Password,
-		},
-		DialTimeout: 10 * time.Second,
-	})
+	opts, err := clientOptions(cfg)
+	if err != nil {
+		return err
+	}
+	opts.Auth.Database = authDatabase
+	conn, err := ch.Open(opts)
 	if err != nil {
 		return fmt.Errorf("clickhouse: open connection: %w", err)
 	}
@@ -59,6 +56,26 @@ func (d *Dumper) Connect(ctx context.Context, cfg *config.Config) error {
 
 	d.conn = conn
 	return nil
+}
+
+// clientOptions builds the native-protocol connection options, with TLS
+// unless --tls=disable (bug 0006). The certificate is verified against
+// the host name (or --tls-server-name) unless --tls=require.
+func clientOptions(cfg *config.Config) (*ch.Options, error) {
+	tlsCfg, err := cfg.TLS.ClientConfig(cfg.Hostname)
+	if err != nil {
+		return nil, fmt.Errorf("clickhouse: %w", err)
+	}
+	return &ch.Options{
+		Addr: []string{fmt.Sprintf("%s:%d", cfg.Hostname, cfg.Port)},
+		Auth: ch.Auth{
+			Database: cfg.Database,
+			Username: cfg.Username,
+			Password: cfg.Password,
+		},
+		TLS:         tlsCfg,
+		DialTimeout: 10 * time.Second,
+	}, nil
 }
 
 // Close releases the underlying connection.

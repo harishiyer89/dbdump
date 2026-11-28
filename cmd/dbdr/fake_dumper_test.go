@@ -111,6 +111,23 @@ func TestFailedSQLDumpRemovesOutput(t *testing.T) {
 	}
 }
 
+// Bug 0008: a finished dump is readable by its owner only.
+func TestFinishedDumpIsOwnerOnly(t *testing.T) {
+	t.Setenv("DBDR_PASSWORD", "x")
+	fakeDumpErr = nil
+	out := filepath.Join(t.TempDir(), "dump.sql")
+	if err := run([]string{"-e=mysql", "-un=u", "-db=a", "-o=" + out}); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	fi, err := os.Stat(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := fi.Mode().Perm(); m != 0o600 {
+		t.Errorf("mode = %o, want 600", m)
+	}
+}
+
 // Bug 0003: restore must connect without the target database, which may
 // not exist yet, and still apply the schema to the -db name.
 func TestRestoreConnectsWithoutTargetDatabase(t *testing.T) {

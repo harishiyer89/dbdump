@@ -205,8 +205,8 @@ func TestParse_FormatNativeWithDataOnly(t *testing.T) {
 	if cfg.Format != FormatNative {
 		t.Errorf("Format = %q, want %q", cfg.Format, FormatNative)
 	}
-	if cfg.HTTPPort != 8123 {
-		t.Errorf("HTTPPort = %d, want default 8123", cfg.HTTPPort)
+	if cfg.HTTPPort != 8443 {
+		t.Errorf("HTTPPort = %d, want default 8443 (HTTPS; TLS is on by default)", cfg.HTTPPort)
 	}
 	if !strings.HasPrefix(cfg.Output, "dbdr_native_") {
 		t.Errorf("expected default native output to be a directory named dbdr_native_..., got %q", cfg.Output)
@@ -308,12 +308,5 @@ func TestSplitDatabases(t *testing.T) {
 	}
 }
 
-// Bug 0004: one exported source of truth for each engine's default port.
-func TestDefaultPort(t *testing.T) {
-	cases := map[DatabaseType]int{ClickHouse: 9000, Postgres: 5432, MySQL: 3306, "nosuch": 0}
-	for engine, want := range cases {
-		if got := DefaultPort(engine); got != want {
-			t.Errorf("DefaultPort(%q) = %d, want %d", engine, got, want)
-		}
-	}
-}
+// Bug 0004 (and 0006): DefaultPort is the one source of per-engine
+// defaults; TestDefaultPortFollowsTLS in tls_test.go covers it.

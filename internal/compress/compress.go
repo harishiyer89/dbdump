@@ -28,7 +28,7 @@ func Open(path string, compression config.Compression) (io.WriteCloser, string, 
 	switch compression {
 	case config.CompressionGzip:
 		path = EnsureExt(path, ".gz")
-		f, err := os.Create(path)
+		f, err := CreatePrivate(path)
 		if err != nil {
 			return nil, "", err
 		}
@@ -36,7 +36,7 @@ func Open(path string, compression config.Compression) (io.WriteCloser, string, 
 
 	case config.CompressionZip:
 		path = EnsureExt(path, ".zip")
-		f, err := os.Create(path)
+		f, err := CreatePrivate(path)
 		if err != nil {
 			return nil, "", err
 		}
@@ -60,7 +60,7 @@ func Open(path string, compression config.Compression) (io.WriteCloser, string, 
 		return &zipWriteCloser{zw: zw, f: f, entry: entryWriter}, path, nil
 
 	default:
-		f, err := os.Create(path)
+		f, err := CreatePrivate(path)
 		if err != nil {
 			return nil, "", err
 		}

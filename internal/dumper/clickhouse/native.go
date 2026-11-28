@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 
+	"github.com/harishiyer89/dbdump/internal/compress"
 	"github.com/harishiyer89/dbdump/internal/config"
 )
 
@@ -61,7 +63,7 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 	ordered, _ := topoSort(entities)
 	mvTargets := mvTargetSet(ordered)
 
-	f, err := os.Create(zipPath)
+	f, err := compress.CreatePrivate(zipPath)
 	if err != nil {
 		return nil, fmt.Errorf("create %q: %w", zipPath, err)
 	}
@@ -86,7 +88,10 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 		method = zip.Deflate
 	}
 
-	client := &http.Client{}
+	client, err := newHTTPClient(cfg)
+	if err != nil {
+		return nil, err
+	}
 
 	for _, e := range ordered {
 		if !shouldDumpData(e, cfg.DumpMVData, mvTargets) {
@@ -339,7 +344,10 @@ func fetchRangeNative(ctx context.Context, client *http.Client, cfg *config.Conf
 // retry attempt (e.g. re-opening a zip archive entry), so no seekable
 // stream is required.
 func (d *Dumper) RestoreNative(ctx context.Context, cfg *config.Config, database, table string, open func() (io.ReadCloser, error)) error {
-	client := &http.Client{}
+	client, err := newHTTPClient(cfg)
+	if err != nil {
+		return err
+	}
 	query := fmt.Sprintf("INSERT INTO %s.%s FORMAT Native", quoteIdent(database), quoteIdent(table))
 
 	maxAttempts := cfg.FetchRetries + 1
@@ -374,7 +382,7 @@ func httpInsertNative(ctx context.Context, client *http.Client, cfg *config.Conf
 	}
 	defer r.Close()
 
-	u := fmt.Sprintf("http://%s:%d/?database=%s&query=%s", cfg.Hostname, cfg.HTTPPort, url.QueryEscape(database), url.QueryEscape(query))
+	u := fmt.Sprintf("%s/?database=%s&query=%s", httpBaseURL(cfg), url.QueryEscape(database), url.QueryEscape(query))
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, r)
 	if err != nil {
 		return err
@@ -398,7 +406,7 @@ func httpInsertNative(ctx context.Context, client *http.Client, cfg *config.Conf
 }
 
 func httpFetchNative(ctx context.Context, client *http.Client, cfg *config.Config, database, query string, dst io.Writer) error {
-	u := fmt.Sprintf("http://%s:%d/?database=%s", cfg.Hostname, cfg.HTTPPort, url.QueryEscape(database))
+	u := fmt.Sprintf("%s/?database=%s", httpBaseURL(cfg), url.QueryEscape(database))
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, strings.NewReader(query))
 	if err != nil {
 		return err
@@ -420,4 +428,28 @@ func httpFetchNative(ctx context.Context, client *http.Client, cfg *config.Confi
 
 	_, err = io.Copy(dst, resp.Body)
 	return err
+}
+
+// newHTTPClient returns the client used for native data over ClickHouse's
+// HTTP interface: HTTPS with the --tls settings unless --tls=disable, so
+// the Basic-auth credentials sent with every request travel inside TLS
+// (bug 0006). A TLS client never falls back to plain HTTP.
+func newHTTPClient(cfg *config.Config) (*http.Client, error) {
+	tlsCfg, err := cfg.TLS.ClientConfig(cfg.Hostname)
+	if err != nil {
+		return nil, fmt.Errorf("clickhouse: %w", err)
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.TLSClientConfig = tlsCfg
+	return &http.Client{Transport: tr}, nil
+}
+
+// httpBaseURL is the scheme, host and port of ClickHouse's HTTP(S)
+// interface for cfg.
+func httpBaseURL(cfg *config.Config) string {
+	scheme := "http"
+	if cfg.TLS.Enabled() {
+		scheme = "https"
+	}
+	return fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(cfg.Hostname, strconv.Itoa(cfg.HTTPPort)))
 }

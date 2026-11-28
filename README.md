@@ -41,7 +41,10 @@ piped, e.g. `echo "$SECRET" | dbdr ...`).
 | `--database` | `-db` | Name of the database to dump; comma-separated for multiple (`-db=a,b,c`), or `all` to dump every database on the server |
 | `--username` | `-un` | Username to connect with (required) |
 | `--hostname` | `-hn` | Host/IP of the database server (default `localhost`) |
-| `--port-number` | `-pn` | Port to connect on (default `9000` for ClickHouse, `5432` for Postgres, `3306` for MySQL) |
+| `--port-number` | `-pn` | Port to connect on (default `9440` for ClickHouse with TLS, `9000` with `--tls=disable`; `5432` for Postgres; `3306` for MySQL) |
+| `--tls` | | `verify-full` (default: encrypt and verify the server certificate) \| `require` (encrypt, don't verify) \| `disable` (plain text, with a warning) -- see [Encryption in transit](#encryption-in-transit---tls) |
+| `--tls-ca` | | PEM file of CA certificates to trust (default: the system trust store) |
+| `--tls-server-name` | | Name to verify the server certificate against, when it differs from `--hostname` (e.g. through a tunnel) |
 | `--engine` | `-e` | `clickhouse` \| `postgres` \| `mysql` (default `clickhouse`) |
 | `--only` | | `schema` (`CREATE` statements, no data) or `data` (`INSERT`/native-format data, no `CREATE`/`DROP`; assumes schema already exists at the destination); unset dumps both |
 | `--format` | `-fmt` | `sql` (portable `INSERT` statements, default; ClickHouse only for now -- see below) \| `native` (the database's own binary wire format -- ClickHouse's `Native` format or Postgres's binary `COPY` format -- fastest, but tied to that engine; requires `--only=data` -- see below) \| `portable` (engine-neutral IR + binary rows; the only format restorable into a *different* engine than it was dumped from; requires `--only=schema` or `--only=data` -- see [Cross-engine dumps](#cross-engine-dumps---formatportable) below) |
@@ -52,7 +55,7 @@ need to touch them):
 
 | Flag | Description |
 |---|---|
-| `--http-port` | HTTP port for ClickHouse's `--format=native` raw data streaming (default `8123`); unused for Postgres, which streams over the same connection as everything else |
+| `--http-port` | HTTP(S) port for ClickHouse's `--format=native` raw data streaming (default `8443` with TLS, `8123` with `--tls=disable`); unused for Postgres, which streams over the same connection as everything else |
 | `--add-drop-statement` | Precede each `CREATE` with `DROP ... IF EXISTS` (default `false` -- see below) |
 | `--split-insert-size` | Rows per multi-row `INSERT` statement; unset (or `0`) means single-row `INSERT`s, any positive value groups that many rows per statement |
 | `--data-compact` | `true` (default) = compact/machine-friendly single-line INSERTs, `false` = pretty/human-readable, one row per line |
@@ -81,7 +84,7 @@ below) and `dbdr list-databases` (see below).
 dbdr list-databases -un=default -hn=10.0.0.5
 
 # Single database, split-insert batches of 200, pretty-printed, gzip-compressed
-dbdr -db=analytics -un=default -hn=10.0.0.5 -pn=9000 \
+dbdr -db=analytics -un=default -hn=10.0.0.5 -pn=9440 \
   --split-insert-size=200 --data-compact=false --compress=gzip -o=analytics_dump.sql
 
 # Multiple databases -> one file per database (always split)
@@ -104,6 +107,36 @@ dbdr restore -un=postgres -hn=10.0.0.6 -e=postgres \
 ```
 
 Run `dbdr` with no arguments for the full flag reference and more examples.
+
+## Encryption in transit: `--tls`
+
+Every connection is encrypted with TLS and the server's certificate is
+verified, by default, on every engine and for every command (dump,
+`restore`, `list-databases`):
+
+| `--tls` | Meaning |
+|---|---|
+| `verify-full` (default) | Encrypt, and verify the certificate chain and host name. Use `--tls-ca` for a private CA, and `--tls-server-name` when connecting through a tunnel to a name the certificate doesn't carry. |
+| `require` | Encrypt, but don't verify the certificate. Protects against eavesdropping, not against an attacker in the middle. |
+| `disable` | Plain text. The password and every row are readable on the network. `dbdr` prints a warning. |
+
+For ClickHouse, TLS uses the secure ports: `9440` for the native protocol
+and `8443` for HTTPS (native data), unless `-pn` / `--http-port` say
+otherwise. With `--tls=disable` the defaults are `9000` and `8123`.
+Postgres negotiates TLS on its usual port, `5432`. There is no
+`prefer`/`allow` mode: a server that doesn't offer TLS is an error, never
+a silent fallback to plain text.
+
+```bash
+# A server whose certificate is signed by an internal CA
+dbdr -db=shop -un=dumper -hn=ch.internal --tls-ca=/etc/dbdr/ca.pem --only=schema -o=schema.sql
+
+# A local test server with no TLS (never across a network you don't control)
+dbdr -db=shop -un=default --tls=disable --only=schema -o=schema.sql
+```
+
+Dump files are created readable by their owner only (`0600`), whatever
+the umask.
 
 ## Multiple databases: `--database`/`-db`
 

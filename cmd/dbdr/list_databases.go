@@ -18,6 +18,7 @@ type listDatabasesArgs struct {
 	Port         int
 	Username     string
 	DatabaseType config.DatabaseType
+	TLS          config.TLS
 }
 
 func runListDatabases(args []string) error {
@@ -42,6 +43,7 @@ func runListDatabases(args []string) error {
 		Username:     la.Username,
 		Password:     password,
 		DatabaseType: la.DatabaseType,
+		TLS:          la.TLS,
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -76,6 +78,8 @@ func parseListDatabasesArgs(args []string) (*listDatabasesArgs, error) {
 	fs.StringVar(&engine, "engine", string(config.ClickHouse), "clickhouse | postgres | mysql")
 	fs.StringVar(&engine2, "e", "", "Alias for --engine")
 
+	resolveTLS := config.RegisterTLSFlags(fs)
+
 	if len(args) == 0 {
 		fs.Usage()
 		return nil, flag.ErrHelp
@@ -93,13 +97,17 @@ func parseListDatabasesArgs(args []string) (*listDatabasesArgs, error) {
 	if la.Username == "" {
 		return nil, fmt.Errorf("--username (or -un) is required")
 	}
+	var err error
+	if la.TLS, err = resolveTLS(); err != nil {
+		return nil, err
+	}
 
 	la.Port = port
 	if port2 != 0 {
 		la.Port = port2
 	}
 	if la.Port == 0 {
-		la.Port = config.DefaultPort(la.DatabaseType)
+		la.Port = config.DefaultPort(la.DatabaseType, la.TLS.Enabled())
 	}
 
 	return la, nil
@@ -117,6 +125,11 @@ Flags:
   --port-number, -pn       Port to connect on (default depends on --engine)
   --engine, -e             clickhouse | postgres | mysql (default "clickhouse")
   --username, -un          Username to connect with (required)
+  --tls                    verify-full (encrypt and verify the server certificate;
+                           default) | require (encrypt, don't verify) | disable (plain
+                           text: the password and all data are readable on the network)
+  --tls-ca                 PEM file of CAs to trust (default: the system trust store)
+  --tls-server-name        Name to verify the certificate against, if not --hostname
 
 Password: never a flag. Checked in order -- the DBDR_PASSWORD environment
 variable, an interactive prompt (if stdin is a terminal), or a line read

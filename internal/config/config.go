@@ -42,13 +42,15 @@ const (
 	FormatPortable Format = "portable" // engine-neutral IR + binary rows; the only format `dbdr restore` can render into a *different* engine than it was dumped from
 )
 
-const defaultHTTPPort = 8123
-
-// DefaultPort returns the conventional port for engine t (ClickHouse's
-// native protocol port, Postgres's and MySQL's server ports), or 0 for an
-// unknown engine. Every subcommand that connects uses this when no port is
-// given, so dump, restore and list-databases always agree.
-func DefaultPort(t DatabaseType) int {
+// DefaultPort returns the conventional port for engine t, or 0 for an
+// unknown engine. ClickHouse's native protocol listens on a separate port
+// for TLS (9440 instead of 9000); Postgres and MySQL negotiate TLS on
+// their usual port. Every subcommand that connects uses this when no port
+// is given, so dump, restore and list-databases always agree.
+func DefaultPort(t DatabaseType, tlsEnabled bool) int {
+	if t == ClickHouse && tlsEnabled {
+		return 9440
+	}
 	return defaultPorts[t]
 }
 
@@ -71,6 +73,7 @@ type Config struct {
 	Hostname     string
 	Port         int
 	HTTPPort     int // used only by --format=native, for raw Native-format streaming
+	TLS          TLS // connection encryption, for every connection (bugs 0006, 0007)
 	DatabaseType DatabaseType
 
 	SchemaOnly       bool
@@ -114,7 +117,9 @@ func Parse(args []string) (*Config, error) {
 	fs.IntVar(&port2, "pn", 0, "Alias for --port-number")
 
 	var httpPort int
-	fs.IntVar(&httpPort, "http-port", 0, "HTTP port for --format=native's raw data streaming (default 8123); the native TCP port above is still used for introspection")
+	fs.IntVar(&httpPort, "http-port", 0, "HTTP(S) port for --format=native's raw data streaming (default 8443 with TLS, 8123 with --tls=disable); the native TCP port above is still used for introspection")
+
+	resolveTLS := RegisterTLSFlags(fs)
 
 	var engine, engine2 string
 	fs.StringVar(&engine, "engine", string(ClickHouse), "Database engine to connect to: clickhouse, postgres, or mysql")
@@ -211,9 +216,12 @@ func Parse(args []string) (*Config, error) {
 	if p := firstNonZeroInt(port2, port); p != 0 {
 		cfg.Port = p
 	}
+	if cfg.TLS, err = resolveTLS(); err != nil {
+		return nil, err
+	}
 	cfg.HTTPPort = httpPort
 	if cfg.HTTPPort == 0 {
-		cfg.HTTPPort = defaultHTTPPort
+		cfg.HTTPPort = DefaultHTTPPort(cfg.TLS.Enabled())
 	}
 
 	formatRaw := strings.ToLower(strings.TrimSpace(firstNonEmpty(format2, format)))
@@ -293,7 +301,7 @@ func (c *Config) applyDefaultsAndValidate() error {
 	}
 
 	if c.Port == 0 {
-		c.Port = DefaultPort(c.DatabaseType)
+		c.Port = DefaultPort(c.DatabaseType, c.TLS.Enabled())
 	}
 
 	if c.SplitInsertSize < 1 {
@@ -413,10 +421,16 @@ Connection:
                            (e.g. -db=a,b,c), or "all" to dump every database on the server
   --username, -un          Username to connect with (required)
   --hostname, -hn          Host/IP of the database server (default "localhost")
-  --port-number, -pn       Port to connect on (default depends on --engine)
+  --port-number, -pn       Port to connect on (default depends on --engine and --tls:
+                           ClickHouse 9440 with TLS, 9000 without; Postgres 5432)
   --engine, -e             clickhouse | postgres | mysql (default "clickhouse")
-  --http-port              HTTP port for --format=native's raw data streaming (default
-                           8123); only needed if that port differs from the default
+  --http-port              HTTP(S) port for --format=native's raw data streaming
+                           (default 8443 with TLS, 8123 with --tls=disable)
+  --tls                    verify-full (encrypt and verify the server certificate;
+                           default) | require (encrypt, don't verify) | disable (plain
+                           text: the password and all data are readable on the network)
+  --tls-ca                 PEM file of CAs to trust (default: the system trust store)
+  --tls-server-name        Name to verify the certificate against, if not --hostname
 
 Dump behavior:
   --only                   "schema" (CREATE statements, no data) or "data" (INSERT

@@ -16,9 +16,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -44,6 +46,7 @@ type Dumper struct {
 	port     int
 	username string
 	password string
+	tls      config.TLS
 
 	conns map[string]*pgx.Conn // database name -> live connection
 
@@ -68,6 +71,7 @@ func (d *Dumper) Connect(ctx context.Context, cfg *config.Config) error {
 	d.port = cfg.Port
 	d.username = cfg.Username
 	d.password = cfg.Password
+	d.tls = cfg.TLS
 
 	initialDB := cfg.Database
 	if initialDB == "" {
@@ -84,18 +88,45 @@ func (d *Dumper) ensureDB(ctx context.Context, database string) (*pgx.Conn, erro
 		return conn, nil
 	}
 
-	connString := fmt.Sprintf(
-		"postgres://%s:%s@%s:%d/%s?sslmode=prefer",
-		url.QueryEscape(d.username), url.QueryEscape(d.password),
-		d.hostname, d.port, url.QueryEscape(database),
-	)
-	conn, err := pgx.Connect(ctx, connString)
+	cc, err := d.connConfig(database)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := pgx.ConnectConfig(ctx, cc)
 	if err != nil {
 		return nil, fmt.Errorf("postgres: connect to database %q: %w", database, err)
 	}
 
 	d.conns[database] = conn
 	return conn, nil
+}
+
+// connConfig builds the connection settings for database. TLS is set on
+// the parsed config directly, never through the URL's sslmode, so there is
+// no "prefer"/"allow" plain-text fallback: with TLS on, every address pgx
+// tries uses the same TLS settings, and a server that refuses TLS is an
+// error (bug 0007). The certificate is verified unless --tls=require.
+func (d *Dumper) connConfig(database string) (*pgx.ConnConfig, error) {
+	u := url.URL{
+		Scheme:   "postgres",
+		User:     url.UserPassword(d.username, d.password),
+		Host:     net.JoinHostPort(d.hostname, strconv.Itoa(d.port)),
+		Path:     "/" + database,
+		RawQuery: "sslmode=disable", // TLS, if any, is set below and has no fallback
+	}
+	cc, err := pgx.ParseConfig(u.String())
+	if err != nil {
+		return nil, fmt.Errorf("postgres: connection settings: %w", err)
+	}
+	tlsCfg, err := d.tls.ClientConfig(d.hostname)
+	if err != nil {
+		return nil, fmt.Errorf("postgres: %w", err)
+	}
+	cc.TLSConfig = tlsCfg
+	for _, fb := range cc.Fallbacks {
+		fb.TLSConfig = tlsCfg
+	}
+	return cc, nil
 }
 
 // Close releases every connection opened during this run.

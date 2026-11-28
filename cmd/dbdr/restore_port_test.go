@@ -10,7 +10,8 @@ func TestParseRestoreArgs_DefaultPortByEngine(t *testing.T) {
 		args []string
 		want int
 	}{
-		{"clickhouse default", []string{"-un=u", "-s=x.sql"}, 9000},
+		{"clickhouse default (TLS)", []string{"-un=u", "-s=x.sql"}, 9440},
+		{"clickhouse --tls=disable", []string{"-un=u", "--tls=disable", "-s=x.sql"}, 9000},
 		{"postgres default", []string{"-un=u", "-e=postgres", "-s=x.sql"}, 5432},
 		{"postgres long engine flag", []string{"-un=u", "--engine=postgres", "-s=x.sql"}, 5432},
 		{"mysql default", []string{"-un=u", "-e=mysql", "-s=x.sql"}, 3306},
@@ -28,6 +29,20 @@ func TestParseRestoreArgs_DefaultPortByEngine(t *testing.T) {
 	}
 }
 
+func TestParseRestoreArgs_HTTPPortFollowsTLS(t *testing.T) {
+	ra, _ := parseRestoreArgs([]string{"-un=u", "-s=x.sql"})
+	if ra.HTTPPort != 8443 {
+		t.Errorf("HTTPPort = %d, want 8443 (TLS on by default)", ra.HTTPPort)
+	}
+	ra, _ = parseRestoreArgs([]string{"-un=u", "--tls=disable", "-s=x.sql"})
+	if ra.HTTPPort != 8123 {
+		t.Errorf("HTTPPort = %d, want 8123 with --tls=disable", ra.HTTPPort)
+	}
+	if ra.TLS.Mode != "disable" {
+		t.Errorf("TLS.Mode = %q, want disable", ra.TLS.Mode)
+	}
+}
+
 func TestParseListDatabasesArgs_DefaultPortByEngine(t *testing.T) {
 	la, err := parseListDatabasesArgs([]string{"-un=u", "-e=postgres"})
 	if err != nil {
@@ -35,5 +50,9 @@ func TestParseListDatabasesArgs_DefaultPortByEngine(t *testing.T) {
 	}
 	if la.Port != 5432 {
 		t.Errorf("Port = %d, want 5432", la.Port)
+	}
+	la, _ = parseListDatabasesArgs([]string{"-un=u"})
+	if la.Port != 9440 || la.TLS.Mode != "verify-full" {
+		t.Errorf("clickhouse: Port = %d TLS = %q, want 9440 verify-full", la.Port, la.TLS.Mode)
 	}
 }
