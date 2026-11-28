@@ -18,6 +18,7 @@ type Config struct {
 
     Username, Password, Hostname string
     Port, HTTPPort               int
+    TLS                          TLS
     DatabaseType                 DatabaseType
 
     SchemaOnly, DataOnly          bool
@@ -34,7 +35,15 @@ type Config struct {
 
 func Parse(args []string) (*Config, error)  // flag.ErrHelp for -h or no args
 func ResolvePassword() (string, error)       // env, then TTY, then stdin
-func DefaultPort(t DatabaseType) int         // 9000, 5432, 3306; 0 if unknown
+func DefaultPort(t DatabaseType, tlsEnabled bool) int // ClickHouse 9440 or 9000; 5432; 3306; 0 if unknown
+func DefaultHTTPPort(tlsEnabled bool) int    // 8443 or 8123
+
+type TLSMode string // TLSVerifyFull (default), TLSRequire, TLSDisable
+type TLS struct { Mode TLSMode; CAFile, ServerName string }
+func ParseTLSMode(s string) (TLSMode, error)
+func (t TLS) Enabled() bool
+func (t TLS) ClientConfig(host string) (*tls.Config, error) // nil when disabled
+func RegisterTLSFlags(fs *flag.FlagSet) func() (TLS, error)
 ```
 
 ## B.2 internal/dumper
@@ -119,6 +128,7 @@ for {
 func Open(path string, c config.Compression) (io.WriteCloser, string, error)
     // gzip appends .gz, zip appends .zip and writes a single streamed
     // entry; the returned string is the path actually created
+func CreatePrivate(path string) (*os.File, error) // mode 0600 whatever the umask
 func EnsureExt(path, ext string) string
 func InsertSuffix(base, suffix string) string   // "a.sql","x" -> "a_x.sql"
 
@@ -163,3 +173,5 @@ func (c *Created) RemoveAll() error   // missing files are not an error
 | `toSchemaTables`, `renderCreateTable` | both | IR out and DDL in |
 | `chGoValue`, `pgGoValue` | each | canonical value to a driver value |
 | `portableSchemaDatabaseName` | both | honour the restore `-db` override |
+| `clientOptions`, `newHTTPClient`, `httpBaseURL` | clickhouse | native TCP and HTTP(S) connections with the `--tls` settings |
+| `connConfig` | postgres | connection settings with TLS set directly, and no plain-text fallback |

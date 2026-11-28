@@ -7,6 +7,9 @@ and writes the schema and data to files you can move anywhere and load
 back with one command.
 
 ```bash
+# Connections use TLS and verify the server's certificate by default;
+# add --tls-ca for an internal CA, or --tls=disable for a local test server.
+
 # ClickHouse: structure as SQL, data in the engine's own binary format
 dbdr -db=shop -un=default --only=schema -o=schema.sql
 dbdr -db=shop -un=default --only=data -fmt=native -o=data.zip
@@ -44,9 +47,12 @@ dbdr restore -e=postgres -un=postgres -s=shop.dbschema -d=shop.dbdata
   such as a ClickHouse `UInt64` stored as a Postgres `numeric(20,0)`,
   carry a small marker in the column comment, so a dump in the other
   direction recovers the original type.
-- **Careful by default.** It never takes a password on the command line,
-  and it emits no `DROP` statements unless you ask for them. If a dump
-  fails, it doesn't leave behind files that look complete.
+- **Secure by default.** Every connection uses TLS with the server's
+  certificate verified, and plain text has to be asked for by name. Dump
+  files are created owner-only. It never takes a password on the
+  command line, and it emits no `DROP` statements unless you ask for
+  them. If a dump fails, it doesn't leave behind files that look
+  complete.
 
 | Engine | Schema | SQL data | Native | Portable |
 |---|---|---|---|---|

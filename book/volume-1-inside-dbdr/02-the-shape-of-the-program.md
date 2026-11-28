@@ -259,6 +259,17 @@ a prompt with echo turned off if standard input is a terminal, then one
 line read from standard input. Anything on a command line is visible to
 every user of the machine through `ps`, and it ends up in shell history.
 
+Encryption is configured in the same place, and shared the same way.
+`RegisterTLSFlags` (`tls.go`) adds `--tls`, `--tls-ca` and
+`--tls-server-name` to whichever flag set it's given, so dump, `restore`
+and `list-databases` all accept them, and it returns a function that
+validates them after parsing. `TLS.ClientConfig` turns the result into a
+`*tls.Config`, the one object both backends pass to their drivers. The
+default port depends on it too: `DefaultPort(engine, tlsEnabled)` gives
+9440 for ClickHouse with TLS and 9000 without. Keep it that way when you
+add an engine. A connection setting that only one command understands is
+a bug waiting to happen, as restore's old port default showed.
+
 ## Exercises
 
 **Exercise 2-1.** Add a `--quiet` flag that suppresses the progress

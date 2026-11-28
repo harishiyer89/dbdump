@@ -21,7 +21,7 @@ GRANT SELECT ON shop.* TO dumper;
 `system.tables` and `system.columns`, which `dbdr` reads to find out
 what's in the database, are readable by every user by default, filtered
 down to what the user may see. A native dump uses the same user over
-HTTP.
+HTTPS.
 
 **Postgres.** Use the built-in role that reads everything. It is
 available from Postgres 14 onwards:

@@ -50,11 +50,12 @@ appear on both engines:
 ## Common messages
 
 These are real messages, from the scratch servers used to write this
-book.
+book, with their port numbers changed to the defaults (those servers
+listened on non-standard ports).
 
 **Wrong password (ClickHouse):**
 ```
-dbdr: clickhouse: ping localhost:9000: code: 516, message: default: Authentication
+dbdr: clickhouse: ping localhost:9440: code: 516, message: default: Authentication
 failed: password is incorrect, or there is no user with such name
 ```
 
@@ -63,12 +64,17 @@ read to the end:
 ```
 dbdr: postgres: connect to database "shop": failed to connect to `user=postgres database=shop`:
 	[::1]:5432 (localhost): dial error: dial tcp [::1]:5432: connect: connection refused
-	127.0.0.1:5432 (localhost): tls error: server refused TLS connection
 	127.0.0.1:5432 (localhost): failed SASL auth: FATAL: password authentication failed for user "postgres" (SQLSTATE 28P01)
 ```
-The `[::1]` and `tls error` lines are the driver trying IPv6 and then
-TLS before IPv4 in plain text. They aren't the problem. (The TLS line
-is a security issue, though; see [Chapter 3](03-protecting-dump-files.md).)
+The `[::1]` line is the driver trying IPv6 first, on a server that only
+listens on IPv4. It isn't the problem.
+
+**TLS problems** have their own messages. The common ones, with their
+causes, are listed in [Chapter 3](03-protecting-dump-files.md): an
+untrusted certificate (`--tls-ca` is missing or wrong), a name mismatch
+(`--tls-server-name`), and `server refused TLS connection` or
+`first record does not look like a TLS handshake` (the server or port
+doesn't speak TLS).
 
 **Nothing listening:**
 ```
@@ -77,24 +83,24 @@ dbdr: clickhouse: ping localhost:19999: dial tcp [::1]:19999: connect: connectio
 
 **No such host:**
 ```
-dbdr: clickhouse: ping no-such-host.invalid:9000: dial tcp: lookup no-such-host.invalid: no such host
+dbdr: clickhouse: ping no-such-host.invalid:9440: dial tcp: lookup no-such-host.invalid: no such host
 ```
 
 **No such database:**
 ```
-dbdr: clickhouse: ping localhost:9000: code: 81, message: Database nosuch does not exist
+dbdr: clickhouse: ping localhost:9440: code: 81, message: Database nosuch does not exist
 ...: server error: FATAL: database "nosuch" does not exist (SQLSTATE 3D000)
 ```
 
-**A native dump that can't reach the HTTP port.** Introspection uses the
-native port, and data uses `--http-port`, so this fails only once it
-starts reading data:
+**A native dump that can't reach the HTTPS port.** Introspection uses
+the native port, and data uses `--http-port`, so this fails only once
+it starts reading data:
 ```
 dbdr: database "shop": shop.orders: fetch range (attempt 2/2): Post
-"http://localhost:8123/?database=shop": dial tcp [::1]:8123: connect: connection refused
+"https://localhost:8443/?database=shop": dial tcp [::1]:8443: connect: connection refused
 ```
-Open port 8123 (or the one you set) between `dbdr` and the server, or
-tunnel it as well.
+Open port 8443 (or the one you set) between `dbdr` and the server, or
+tunnel it as well. With `--tls=disable` the URL is `http://` on 8123.
 
 **Native without `--only=data`:**
 ```

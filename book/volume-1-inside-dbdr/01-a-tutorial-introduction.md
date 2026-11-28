@@ -54,12 +54,23 @@ the environment, or prompts for it:
 export DBDR_PASSWORD=...
 ```
 
+It also encrypts every connection by default, and verifies the
+server's certificate. The two containers above have no TLS, so every
+command in this chapter adds `--tls=disable`, and `dbdr` warns each
+time that it's sending everything in plain text. That's fine for
+containers on your own machine. Across any network you don't control,
+leave TLS on. The README's "Encryption in transit" section explains
+`--tls-ca` for servers with their own CA. With `--tls=disable`,
+ClickHouse's default ports are the plain ones the containers publish,
+9000 and 8123. With TLS they would be 9440 and 8443.
+
 ## The first dump
 
 The first thing to find out is what's on the server:
 
 ```
-$ dbdr list-databases -un=default
+$ dbdr list-databases -un=default --tls=disable
+warning: --tls=disable: the password and all data cross the network in plain text
 connecting to clickhouse at localhost:9000 as "default"...
 shop
 ```
@@ -72,7 +83,8 @@ purpose.
 Now dump the structure of `shop`, with no data:
 
 ```
-$ dbdr -db=shop -un=default --only=schema -o=shop_schema.sql
+$ dbdr -db=shop -un=default --only=schema -o=shop_schema.sql --tls=disable
+warning: --tls=disable: the password and all data cross the network in plain text
 connecting to clickhouse at localhost:9000 as "default"...
 dumping database "shop" -> shop_schema.sql... done in 5ms
 ```
@@ -128,7 +140,8 @@ does, and [Chapter 4](04-entities-and-dependency-order.md) shows how.
 Drop `--only=schema` and you get data as well:
 
 ```
-$ dbdr -db=shop -un=default --split-insert-size=10000 -o=shop.sql
+$ dbdr -db=shop -un=default --split-insert-size=10000 -o=shop.sql --tls=disable
+warning: --tls=disable: the password and all data cross the network in plain text
 connecting to clickhouse at localhost:9000 as "default"...
 dumping database "shop" -> shop.sql... done in 266ms
 $ grep -c '^INSERT' shop.sql
@@ -163,7 +176,8 @@ for its own binary format and copies the bytes straight into a zip,
 without decoding them:
 
 ```
-$ dbdr -db=shop -un=default --only=data -fmt=native -o=data.zip
+$ dbdr -db=shop -un=default --only=data -fmt=native -o=data.zip --tls=disable
+warning: --tls=disable: the password and all data cross the network in plain text
 connecting to clickhouse at localhost:9000 as "default"...
 dumping database "shop" (native) -> data.zip...
   shop.orders: computing 1 range boundaries on product_id... done in 3ms
@@ -183,7 +197,8 @@ You pair it with the schema dump from before. To restore both into a
 second server:
 
 ```
-$ dbdr restore -un=default -hn=target -s=shop_schema.sql -d=data.zip
+$ dbdr restore -un=default -hn=target -s=shop_schema.sql -d=data.zip --tls=disable
+warning: --tls=disable: the password and all data cross the network in plain text
 connecting to clickhouse at target:9000 as "default"...
 applying schema from shop_schema.sql (6 statement(s))...
 schema applied in 9ms
@@ -204,8 +219,9 @@ The native format belongs to one engine. To move data between engines,
 one small JSON file and the rows go to a compact binary file:
 
 ```
-$ dbdr -db=shop -un=default --only=schema -fmt=portable -o=shop.dbschema
-$ dbdr -db=shop -un=default --only=data -fmt=portable -o=shop.dbdata
+$ dbdr -db=shop -un=default --only=schema -fmt=portable -o=shop.dbschema --tls=disable
+$ dbdr -db=shop -un=default --only=data -fmt=portable -o=shop.dbdata --tls=disable
+warning: --tls=disable: the password and all data cross the network in plain text
 connecting to clickhouse at localhost:9000 as "default"...
 dumping database "shop" (portable) -> shop.dbdata...
   shop.daily_units: 250 row(s)
@@ -218,7 +234,8 @@ Neither file mentions Postgres. The destination is chosen when you
 restore, not when you dump:
 
 ```
-$ DBDR_PASSWORD=pg dbdr restore -e=postgres -un=postgres -s=shop.dbschema -d=shop.dbdata
+$ DBDR_PASSWORD=pg dbdr restore -e=postgres -un=postgres -s=shop.dbschema -d=shop.dbdata --tls=disable
+warning: --tls=disable: the password and all data cross the network in plain text
 connecting to postgres at localhost:5432 as "postgres"...
 applying portable schema from shop.dbschema (database "shop", 3 table(s)) -> postgres...
 schema applied in 9ms

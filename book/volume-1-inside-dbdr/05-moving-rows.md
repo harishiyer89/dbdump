@@ -153,8 +153,11 @@ from the result's column type. The driver hands back a `Date` as a
 `time.Time`, and written with a time part it would no longer compare
 with a `Date` column, so dates are written as dates.
 
-Data goes over HTTP on `--http-port` (8123 by default). Introspection
-still uses the native TCP port. So a native dump needs both ports open.
+Data goes over HTTPS on `--http-port` (8443 by default, or HTTP on 8123
+with `--tls=disable`). The same TLS settings apply as for the native
+connection, so the Basic-auth credentials sent with every range request
+travel inside TLS (`newHTTPClient`, `httpBaseURL`). Introspection still
+uses the native TCP port, so a native dump needs both ports open.
 
 ## The Postgres native path: splicing COPY streams
 

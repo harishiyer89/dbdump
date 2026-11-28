@@ -9,11 +9,12 @@ into a ticket. Each step points to the chapter that explains it.
       ClickHouse, or `pg_read_all_data` on Postgres. (Ch. 2)
 - [ ] Store its password as a file with mode `0600`, or as a mounted
       secret. (Ch. 3)
-- [ ] Decide on transport: run on the database host or its private
-      network, or tunnel. Never send plain ClickHouse HTTP across an
-      untrusted network. (Ch. 3)
-- [ ] Copy `dbdr-backup.sh`, set `DB_NAME`, `BACKUP_ROOT`, `KEEP_DAYS`
-      and `DBDR_PASSWORD_FILE`. (Ch. 7)
+- [ ] TLS on the server: ClickHouse `tcp_port_secure` and `https_port`,
+      Postgres `ssl = on` plus `hostssl`-only lines for the role. Get the
+      CA file. Never use `--tls=disable` across a network you don't
+      control. (Ch. 3)
+- [ ] Copy `dbdr-backup.sh`, set `DB_NAME`, `BACKUP_ROOT`, `KEEP_DAYS`,
+      `DBDR_PASSWORD_FILE` and, for an internal CA, `TLS_CA`. (Ch. 7)
 - [ ] Put the backup directory on an encrypted volume, or add
       encryption to the script. (Ch. 3)
 - [ ] Schedule it with a timer or CronJob that doesn't allow overlapping

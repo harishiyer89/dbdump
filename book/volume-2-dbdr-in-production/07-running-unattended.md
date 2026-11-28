@@ -30,6 +30,7 @@ Each design choice is there for a reason from an earlier chapter:
 | `set -euo pipefail` | any failure stops the run with a nonzero status |
 | `umask 077` | owner-only files ([Chapter 3](03-protecting-dump-files.md)) |
 | `DBDR_PASSWORD_FILE` | the password comes from a secret file, never the command line or the crontab |
+| `TLS_MODE`, `TLS_CA` | TLS with certificate verification by default; `TLS_CA` for an internal CA ([Chapter 3](03-protecting-dump-files.md)) |
 | `mkdir "$lock"` | two runs never write to the same place; `mkdir` is atomic, and works on macOS, where `flock` isn't installed |
 | `$out.partial`, then `mv` | a directory without `.partial` is always complete; a `SIGKILL` can only ever leave a `.partial` behind |
 | `SHA256SUMS` | the files can be checked before a restore |
@@ -40,7 +41,7 @@ Each design choice is there for a reason from an earlier chapter:
 
 ```
 $ DB_NAME=shop BACKUP_ROOT=/var/backups/dbdr DBDR_PASSWORD_FILE=/run/secrets/dumper \
-    ./dbdr-backup.sh
+    TLS_CA=/etc/dbdr/ca.pem ./dbdr-backup.sh
 2026-11-28T12:50:04Z dumping clickhouse database shop from localhost into /var/backups/dbdr/shop-20261128T125004Z
 2026-11-28T12:50:05Z ok: 372K in /var/backups/dbdr/shop-20261128T125004Z
 $ ls -l /var/backups/dbdr/shop-20261128T125004Z
@@ -54,7 +55,9 @@ data.zip: OK
 ```
 
 For Postgres, set `ENGINE=postgres`. The same script, with the same
-settings otherwise, was tested against both engines.
+settings otherwise, was tested over verified TLS against both engines,
+with a ClickHouse server on its secure ports and a Postgres role
+allowed only `hostssl` connections.
 
 When the password is wrong:
 

@@ -25,6 +25,20 @@ There is no password flag. In order, `dbdr` uses:
 2. a prompt with echo turned off, if standard input is a terminal;
 3. one line read from standard input, without its trailing newline.
 
+## A.2a Encryption
+
+Every command encrypts its connections by default.
+
+| `--tls` | Encrypts | Verifies the certificate | Notes |
+|---|---|---|---|
+| `verify-full` (default) | yes | chain and host name (or `--tls-server-name`), against `--tls-ca` or the system store | |
+| `require` | yes | no | defeats eavesdropping, not an attacker in the middle |
+| `disable` | no | no | prints `warning: --tls=disable: ...` to standard error |
+
+There is no fallback. A TLS client never retries in plain text, and a
+server that doesn't offer TLS is an error. TLS 1.2 is the minimum.
+Every output file is created with mode `0600`.
+
 ## A.3 Dump flags
 
 | Flag | Alias | Default | Meaning |
@@ -32,9 +46,12 @@ There is no password flag. In order, `dbdr` uses:
 | `--database` | `-db` | (required) | Database to dump. Several are comma-separated. `all` means every database `list-databases` would show, and can't be combined with names. |
 | `--username` | `-un` | (required) | |
 | `--hostname` | `-hn` | `localhost` | |
-| `--port-number` | `-pn` | by engine: 9000, 5432, 3306 | |
+| `--port-number` | `-pn` | by engine and TLS: ClickHouse 9440 (9000 with `--tls=disable`), Postgres 5432, MySQL 3306 | |
 | `--engine` | `-e` | `clickhouse` | `clickhouse`, `postgres` or `mysql` (a stub) |
-| `--http-port` | | `8123` | ClickHouse HTTP port, used only for native data |
+| `--http-port` | | `8443` (`8123` with `--tls=disable`) | ClickHouse HTTP(S) port, used only for native data |
+| `--tls` | | `verify-full` | `verify-full`, `require` or `disable` (A.2a) |
+| `--tls-ca` | | system trust store | PEM file of CAs to trust |
+| `--tls-server-name` | | `--hostname` | name to verify the certificate against |
 | `--only` | | both | `schema` or `data` |
 | `--format` | `-fmt` | `sql` | `sql`, `native` or `portable` |
 | `--output` | `-o` | see A.6 | |
@@ -61,8 +78,9 @@ Rules that `config.Parse` enforces:
 |---|---|---|---|
 | `--username` | `-un` | (required) | |
 | `--hostname` | `-hn` | `localhost` | |
-| `--port-number` | `-pn` | by engine: 9000, 5432, 3306 | the destination engine's port |
-| `--http-port` | | `8123` | ClickHouse HTTP port, for native data |
+| `--port-number` | `-pn` | by engine and TLS, as for a dump | the destination engine's port |
+| `--http-port` | | `8443` (`8123` with `--tls=disable`) | ClickHouse HTTP(S) port, for native data |
+| `--tls`, `--tls-ca`, `--tls-server-name` | | `verify-full` | as for a dump (A.2a) |
 | `--engine` | `-e` | `clickhouse` | the destination engine |
 | `--schema` | `-s` | | a `.sql` or a `.dbschema` file |
 | `--data` | `-d` | | a `.zip` or a `.dbdata` file |
@@ -75,7 +93,8 @@ given, both must be portable or both same-engine.
 ## A.5 list-databases flags
 
 `--username`/`-un` (required), `--hostname`/`-hn`, `--port-number`/`-pn`
-(default chosen by engine), and `--engine`/`-e`. It leaves out
+(default chosen by engine and TLS), `--engine`/`-e`, and the three TLS
+flags (A.2a). It leaves out
 `system`, `information_schema` and `default` on ClickHouse, and
 `template0` and `template1` on Postgres.
 

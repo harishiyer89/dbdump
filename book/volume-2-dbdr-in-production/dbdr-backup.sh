@@ -26,7 +26,9 @@ DB_HOST="${DB_HOST:-localhost}"
 DB_PORT="${DB_PORT:-}"            # empty: dbdr's default for ENGINE
 DB_USER="${DB_USER:-dumper}"      # a read-only user; see Chapter 2
 DB_NAME="${DB_NAME:?set DB_NAME}"
-HTTP_PORT="${HTTP_PORT:-8123}"    # ClickHouse native data only
+HTTP_PORT="${HTTP_PORT:-}"        # ClickHouse native data; empty: 8443 with TLS
+TLS_MODE="${TLS_MODE:-verify-full}" # verify-full | require | disable
+TLS_CA="${TLS_CA:-}"              # PEM file of the CA that signed the server cert
 BACKUP_ROOT="${BACKUP_ROOT:?set BACKUP_ROOT}"
 KEEP_DAYS="${KEEP_DAYS:-14}"
 DBDR="${DBDR:-dbdr}"
@@ -51,10 +53,11 @@ out="$BACKUP_ROOT/$DB_NAME-$stamp"
 work="$out.partial"
 mkdir "$work"
 
-conn=(-e="$ENGINE" -hn="$DB_HOST" -un="$DB_USER" -db="$DB_NAME")
+conn=(-e="$ENGINE" -hn="$DB_HOST" -un="$DB_USER" -db="$DB_NAME" --tls="$TLS_MODE")
 [[ -n "$DB_PORT" ]] && conn+=(-pn="$DB_PORT")
+[[ -n "$TLS_CA" ]] && conn+=(--tls-ca="$TLS_CA")
 native=(--only=data -fmt=native --compress=zip)
-[[ "$ENGINE" == clickhouse ]] && native+=(--http-port="$HTTP_PORT")
+[[ "$ENGINE" == clickhouse && -n "$HTTP_PORT" ]] && native+=(--http-port="$HTTP_PORT")
 
 log "dumping $ENGINE database $DB_NAME from $DB_HOST into $out"
 "$DBDR" "${conn[@]}" --only=schema -o="$work/schema.sql" 2>>"$work/dbdr.log"
