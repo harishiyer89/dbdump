@@ -1,0 +1,148 @@
+# Chapter 7 — Running Unattended
+
+A backup that someone has to remember to run isn't a backup. This
+chapter turns everything in the earlier chapters into a job that runs
+on a schedule and stops loudly when it fails. The script is
+[`dbdr-backup.sh`](dbdr-backup.sh), next to this chapter. Copy it and
+change the settings at the top.
+
+## What the script does
+
+```mermaid
+graph TD
+    L{"lock free?"} -->|no| X["exit 75"]
+    L -->|yes| P["mkdir NAME-STAMP.partial"]
+    P --> S["schema dump"]
+    S --> D["native data dump"]
+    D --> C["SHA256SUMS"]
+    C --> M["rename to NAME-STAMP"]
+    M --> R["delete backups older than KEEP_DAYS"]
+    S -->|fails| F["exit 1; .partial kept, with its log"]
+    D -->|fails| F
+```
+*Only a complete backup gets its final name. Old backups are deleted
+only after a new one has succeeded.*
+
+Each design choice is there for a reason from an earlier chapter:
+
+| Line | Why |
+|---|---|
+| `set -euo pipefail` | any failure stops the run with a nonzero status |
+| `umask 077` | owner-only files ([Chapter 3](03-protecting-dump-files.md)) |
+| `DBDR_PASSWORD_FILE` | the password comes from a secret file, never the command line or the crontab |
+| `mkdir "$lock"` | two runs never write to the same place; `mkdir` is atomic, and works on macOS, where `flock` isn't installed |
+| `$out.partial`, then `mv` | a directory without `.partial` is always complete; a `SIGKILL` can only ever leave a `.partial` behind |
+| `SHA256SUMS` | the files can be checked before a restore |
+| retention last | a failing run never deletes the last good backups |
+| exit `75` when locked | "temporary failure", so a scheduler can tell it apart from a real error |
+
+## Running it
+
+```
+$ DB_NAME=shop BACKUP_ROOT=/var/backups/dbdr DBDR_PASSWORD_FILE=/run/secrets/dumper \
+    ./dbdr-backup.sh
+2026-11-28T12:50:04Z dumping clickhouse database shop from localhost into /var/backups/dbdr/shop-20261128T125004Z
+2026-11-28T12:50:05Z ok: 372K in /var/backups/dbdr/shop-20261128T125004Z
+$ ls -l /var/backups/dbdr/shop-20261128T125004Z
+-rw-------  SHA256SUMS
+-rw-------  data.zip
+-rw-------  dbdr.log
+-rw-------  schema.sql
+$ (cd /var/backups/dbdr/shop-20261128T125004Z && shasum -a 256 -c SHA256SUMS)
+schema.sql: OK
+data.zip: OK
+```
+
+For Postgres, set `ENGINE=postgres`. The same script, with the same
+settings otherwise, was tested against both engines.
+
+When the password is wrong:
+
+```
+2026-11-28T12:50:17Z dumping clickhouse database shop from localhost into .../shop-20261128T125017Z
+$ echo $?
+1
+$ ls /var/backups/dbdr
+shop-20261128T125004Z
+shop-20261128T125017Z.partial
+$ tail -1 /var/backups/dbdr/shop-20261128T125017Z.partial/dbdr.log
+dbdr: clickhouse: ping localhost:9000: code: 516, message: dumper: Authentication failed: ...
+```
+
+The good backup is untouched. The failed one is clearly marked, and
+its log says why it failed. Delete `.partial` directories once you have
+read them. The script leaves them alone on purpose.
+
+## Scheduling
+
+**cron.** Put the settings in a file only the backup user can read,
+never in the crontab line itself:
+
+```
+# m h dom mon dow   command
+15 2 * * *  . /etc/dbdr/shop.env && /usr/local/bin/dbdr-backup.sh >>/var/log/dbdr/shop.log 2>&1
+```
+
+**systemd.** A service unit plus a timer. `OnFailure=` gives you
+alerting for free:
+
+```ini
+# /etc/systemd/system/dbdr-shop.service
+[Unit]
+OnFailure=notify-oncall@%n.service
+
+[Service]
+Type=oneshot
+User=dbdr
+EnvironmentFile=/etc/dbdr/shop.env
+ExecStart=/usr/local/bin/dbdr-backup.sh
+SuccessExitStatus=75
+
+# /etc/systemd/system/dbdr-shop.timer
+[Timer]
+OnCalendar=*-*-* 02:15:00
+Persistent=true
+[Install]
+WantedBy=timers.target
+```
+
+**Kubernetes.** A `CronJob` with `concurrencyPolicy: Forbid`, the
+password mounted from a `Secret` as a file, and `DBDR_PASSWORD_FILE`
+pointing at it. Write to a volume that outlives the pod, and give the
+job's failure an alert like any other.
+
+## Alerting
+
+Alert on these three things, and nothing else:
+
+1. **The job exited nonzero.** Any status other than 0 or 75.
+2. **No new complete backup for longer than the interval.** This catches
+   the job that silently stopped running, which an exit-status alert
+   never sees.
+3. **The backup shrank sharply** compared with the previous one. This
+   catches the missing-privilege trap in
+   [Chapter 2](02-least-privilege.md), where a dump succeeds without some
+   of its tables.
+
+## Test the restore, not just the backup
+
+On a schedule, at least monthly, restore the latest backup into a
+scratch server and run the checks from
+[Chapter 6](06-proving-a-restore.md). A backup that has never been
+restored is a hope, not a backup. Record the date and result of each
+test. An auditor will ask (SOC 2 A1.2, FedRAMP CP-4 and CP-9).
+
+## Exercises
+
+**Exercise 7-1.** Extend the script to encrypt `data.zip` and
+`schema.sql` with `age` before `SHA256SUMS` is written. Should the
+checksums cover the encrypted or the plain files?
+
+**Exercise 7-2.** Add the "backup shrank" check from the alerting
+section to the script itself: compare the new `data.zip` with the last
+complete backup, and exit with a distinct status if it is under half
+the size.
+
+**Exercise 7-3.** Write the monthly restore test as a second script
+that picks the newest complete backup, restores it into a scratch
+database, profiles one table, and drops the database again.

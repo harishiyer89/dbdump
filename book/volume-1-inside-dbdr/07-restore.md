@@ -1,0 +1,202 @@
+# Chapter 7 — Restore
+
+Everything so far has been about writing artifacts. `cmd/dbdr/restore.go`
+reads them back, and it is the only code in the program that does. It
+doesn't depend on any engine: it works out what kind of file it has
+been given and calls the matching `Dumper` method.
+
+## Choosing a path
+
+```
+dbdr restore -e=<engine> [-s <schema>] [-d <data>] [-db <name>]
+```
+
+The file extensions decide everything:
+
+```go
+portableSchema := strings.HasSuffix(rargs.SchemaPath, ".dbschema")
+portableData := strings.HasSuffix(rargs.DataPath, ".dbdata")
+if rargs.SchemaPath != "" && rargs.DataPath != "" && portableSchema != portableData {
+    return fmt.Errorf("--schema and --data must both be portable (.dbschema/.dbdata) or both same-engine (schema.sql/.zip), not a mix")
+}
+```
+
+```mermaid
+graph TD
+    S{"--schema"} -->|"*.sql"| E["readSQLStatements, then Exec each"]
+    S -->|"*.dbschema"| A["ApplyPortableSchema"]
+    D{"--data"} -->|"*.zip"| N["RestoreNative for each entry"]
+    D -->|"*.dbdata"| L["LoadPortableData for each file"]
+    E --> F["Finalize (only if --data was given)"]
+    A --> F
+    N --> F
+    L --> F
+```
+*Schema first, then data, then Finalize. Either half can be left out,
+but not both, and the two kinds can't be mixed.*
+
+Both flags are optional, which allows the common two-step workflow:
+load the structure now and the data later, or load the data again into
+a structure that is already there.
+
+## Replaying SQL
+
+`readSQLStatements` is deliberately simple:
+
+```go
+for _, line := range strings.Split(string(raw), "\n") {
+    if strings.HasPrefix(strings.TrimSpace(line), "--") {
+        continue
+    }
+    kept = append(kept, line)
+}
+for _, part := range strings.Split(content, ";\n") {
+    ...
+}
+```
+
+It drops comment lines and splits on a semicolon at the end of a line.
+That is exactly what `dbdr` writes, so it works for files `dbdr` wrote.
+**It is not a SQL lexer.** A string literal or a view body containing
+`;` followed by a newline would be cut in two. Before you let this
+function read SQL that people wrote by hand, make it understand
+quotes.
+
+Each statement goes to `Exec`. For Postgres, `Exec` also follows the
+`CREATE DATABASE` lines, as described in
+[Chapter 3](03-the-dumper-interface.md).
+
+## Loading native data
+
+`nativeEntriesFromZip` turns every `<database>/<table>.native` entry
+into a target. For Postgres the table part is `schema.table`. Then
+each one is loaded with an opener:
+
+```go
+for _, e := range entries {
+    if err := d.RestoreNative(ctx, cfg, e.Database, e.Table, e.file.Open); err != nil {
+        return fmt.Errorf("load %s.%s: %w", e.Database, e.Table, err)
+    }
+}
+```
+
+`e.file` is a `*zip.File`, and its `Open` method is already an opener
+of the right type.
+
+ClickHouse posts the stream to `INSERT INTO ... FORMAT Native` over
+HTTP. Postgres passes it to `CopyFrom`. If an attempt fails, the
+backend calls `open` again and starts over from byte zero. This is why
+the interface takes a function and not a reader.
+
+## Loading portable data
+
+A portable data dump may be several files: the base `.dbdata`, plus one
+`<base>_<table>.dbdata` for every table that was too big to group.
+`discoverPortableDataFiles` finds them:
+
+1. If the base file exists, it comes first.
+2. If a `.dbschema` was given, it looks for `<base>_<table>.dbdata` for
+   each table the schema names. This is exact.
+3. Otherwise it globs `<base>_*.dbdata`. This is a best guess, and the
+   reason a paired schema is the better choice.
+
+Each file goes to `LoadPortableData`, which reads table headers and
+rows from the stream and streams them into the destination's bulk
+loader.
+
+`-db` names the destination database. It is required when a `.dbdata`
+file is restored on its own, because nothing else names the database.
+When a `.dbschema` is given, the schema's `Name` is used unless `-db`
+overrides it. That override is applied in both backends by
+`portableSchemaDatabaseName`, a function that exists because the
+override was once ignored. The target may not exist yet, so `restore`
+connects *without* it. ClickHouse then uses `default` and Postgres uses
+`postgres`, and `ApplyPortableSchema` creates the target before
+anything is written to it.
+
+## Finalize
+
+```go
+if rargs.DataPath != "" {
+    if err := d.Finalize(ctx, connCfg); err != nil {
+        return fmt.Errorf("finalize: %w", err)
+    }
+}
+```
+
+ClickHouse has nothing to do here. Postgres refreshes every
+materialized view that `pg_matviews` still reports as unpopulated.
+Here is the end of a Postgres native restore of `shop`:
+
+```
+loading shop.public.customers... done in 3ms
+loading shop.public.products... done in 0s
+loading shop.public.orders... done in 2.152s
+done in 2.155s
+refreshing materialized view shop."public"."daily_units"... done
+```
+
+The `if` matters. Run `Finalize` after a schema-only restore, and each
+materialized view is refreshed against empty tables. It is then marked
+as populated, so a later data-only restore skips it, and the view stays
+empty for good. This was found by testing the two-step workflow, not
+the one-step one. When you change `restore.go`, test both.
+
+## Sequences after a restore
+
+`COPY` doesn't advance sequences. If nothing were done, the first
+ordinary `INSERT` after a restore would try `id = 1` and collide with a
+restored row. The schema dump deals with this ahead of time by storing
+each sequence's value at dump time:
+
+```sql
+SELECT setval('"public"."orders_id_seq"', 250000, true);
+...
+SELECT setval('"public"."customers_id_seq"', 500, true);
+```
+
+The first form handles `SERIAL` sequences, which are entities of their
+own. The second handles the sequences behind `GENERATED AS IDENTITY`
+columns, which Postgres creates implicitly with the table. After the
+restore above:
+
+```
+shop=# insert into orders (customer_id, product_id, qty) values (1,1,2) returning id;
+ 250001
+shop=# insert into customers (email) values ('new@example.com') returning id;
+ 501
+```
+
+## Safety defaults
+
+Several defaults exist to protect the destination. Keep them unless you
+have a very good reason:
+
+- **No `DROP` unless asked.** Without `--add-drop-statement`, a
+  `CREATE` that conflicts with an existing object fails loudly. A dump
+  replayed against the wrong server stops at its first statement
+  instead of replacing that server's tables.
+- **`CREATE DATABASE IF NOT EXISTS`** (ClickHouse), or its `Exec`
+  equivalent (Postgres), so a schema file contains everything it needs.
+- **No password in argv**, on restore as much as on dump.
+
+## Exercises
+
+**Exercise 7-1.** Make `readSQLStatements` aware of quotes: single
+quotes with `''` escapes, double-quoted identifiers, backticks, and
+Postgres dollar quoting (`$$ ... $$`). Write the tests first.
+
+**Exercise 7-2.** Add `--dry-run` to `restore`. It should print what
+would be executed and loaded (statements, entries, files and row
+counts) without connecting to a server for anything but the
+connection check.
+
+**Exercise 7-3.** `runRestore` connects with the `Database` field
+cleared, then passes the real target to every later call. Find the
+line, and list what would break, on each engine, if `Connect` were
+given the target database instead. (Hint: the target may not exist
+yet.)
+
+**Exercise 7-4.** A data-only restore of a `.dbdata` file with no
+paired schema falls back to globbing. Construct two dumps in the same
+directory whose files the glob would mix up, then design a fix.

@@ -1,0 +1,141 @@
+# Chapter 2 — Least Privilege
+
+`dbdr` does whatever its database user is allowed to do. If you dump as
+a superuser, a mistake on the command line has a superuser's reach. So
+create one user for dumping, which can read and nothing else, and a
+second for restoring, which can create and write to its target only.
+Both engines make this easy. This chapter gives the smallest grants
+that work. Every one of them was tested against ClickHouse 26.6 and
+Postgres 16.
+
+## A user for dumping
+
+**ClickHouse.** One grant is enough for every dump format and for
+`list-databases`:
+
+```sql
+CREATE USER dumper IDENTIFIED BY '...';
+GRANT SELECT ON shop.* TO dumper;
+```
+
+`system.tables` and `system.columns`, which `dbdr` reads to find out
+what's in the database, are readable by every user by default, filtered
+down to what the user may see. A native dump uses the same user over
+HTTP.
+
+**Postgres.** Use the built-in role that reads everything. It is
+available from Postgres 14 onwards:
+
+```sql
+CREATE ROLE dumper LOGIN PASSWORD '...';
+GRANT pg_read_all_data TO dumper;
+```
+
+With it, `dumper` can produce every format. That includes the
+sequence values a schema dump records with `setval`, and the
+`pg_stats` histograms a native dump uses to split large tables. A
+schema dump taken as `dumper` is identical, byte for byte apart from
+the timestamp, to one taken as `postgres`.
+
+## The trap: a user who can't see everything
+
+This is the most important thing in the chapter. **ClickHouse doesn't
+show a user the tables that user can't read.** A dump run as a user
+with too few grants doesn't fail. It succeeds and leaves those tables
+out, with no warning at all:
+
+```
+$ dbdr -db=shop_dates -un=partial --only=data -fmt=portable -o=p.dbdata
+  shop_dates.events32: 250000 row(s) -> p_events32.dbdata
+  1 file(s) in 171ms                      # exit status 0
+```
+
+`shop_dates` has two tables. The user `partial` had `SELECT` on only
+one of them, so as far as `dbdr` could tell, the other didn't exist.
+
+Three habits protect you:
+
+1. **Grant on the whole database** (`ON shop.*`), not table by table.
+   Then a table added next month is dumped too.
+2. **Check the count.** Each SQL dump's header says
+   `-- entities: N`, and a native zip has one entry per table that
+   stores data. Compare these with what you expect. The checks in
+   [Chapter 6](06-proving-a-restore.md) catch the rest.
+3. **When a user *can* see a table but not read it, the dump fails,
+   loudly:**
+
+   ```
+   dbdr: database "shop_dates": clickhouse: count rows for orders: code: 497,
+   message: partial: Not enough privileges. ...
+   ```
+
+   That is the safe way to fail. It exits with status 1 and leaves no
+   files behind.
+
+Postgres doesn't hide tables like this. A role that can't read a table
+still sees it in the catalog, and its dump fails with
+`permission denied`.
+
+## A user for restoring
+
+**ClickHouse.** For a portable restore into a new database, grant on
+the target database only:
+
+```sql
+CREATE USER restorer IDENTIFIED BY '...';
+GRANT CREATE DATABASE, CREATE TABLE, INSERT, SELECT ON shop_r.* TO restorer;
+```
+
+```
+$ dbdr restore -un=restorer -db=shop_r -s=p.dbschema -d=p.dbdata
+...
+done in 407ms
+```
+
+A same-engine restore from `schema.sql` creates objects with the names
+stored in the file, so the grants must be on *that* database. Add
+`CREATE VIEW` if the schema has views or materialized views. If a grant
+is missing, ClickHouse's error names the exact privilege:
+
+```
+dbdr: s.sql: statement 1/6: code: 497, message: restorer: Not enough privileges.
+To execute this query, it's necessary to have the grant CREATE DATABASE ON shop
+```
+
+**Postgres.** A role that can create databases is enough. It owns what
+it creates, so it needs nothing else:
+
+```sql
+CREATE ROLE restorer LOGIN CREATEDB PASSWORD '...';
+```
+
+```
+$ dbdr restore -e=postgres -un=restorer -db=shop_from_ch -s=p.dbschema -d=p.dbdata
+...
+shop=# select pg_get_userbyid(datdba) from pg_database where datname = 'shop_from_ch';
+ restorer
+```
+
+Restoring *into an existing database* owned by someone else needs the
+usual `CREATE` on its schemas and `INSERT` on its tables. Avoid it if
+you can. Restoring into a fresh database and then renaming it is easier
+to reason about, and easier to undo.
+
+## Never use the same user for both
+
+A dumping user that can also write is one typo away from a restore into
+the wrong place. Keep the two apart, store their passwords separately,
+and give the dumping user's password to the backup job only.
+
+## Exercises
+
+**Exercise 2-1.** Create the `dumper` user on one of your ClickHouse
+servers and dump as it. Then revoke its `SELECT` on one table, dump
+again, and find the difference without reading the data.
+
+**Exercise 2-2.** On Postgres 13 or older, `pg_read_all_data` doesn't
+exist. Work out the grants a dumping role needs there: tables,
+sequences, and future tables through `ALTER DEFAULT PRIVILEGES`.
+
+**Exercise 2-3.** Write the restore grants for a ClickHouse schema that
+includes a dictionary. Which privilege does `CREATE DICTIONARY` need?

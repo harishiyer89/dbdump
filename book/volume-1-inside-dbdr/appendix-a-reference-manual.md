@@ -1,0 +1,206 @@
+# Appendix A — Reference Manual
+
+This appendix brings together, in one place, everything the chapters
+introduce one piece at a time: the commands and their flags, the
+artifacts and their formats, and the type mappings. Where it and the
+code disagree, the code is right, and this appendix needs fixing.
+
+## A.1 Commands
+
+```
+dbdr [dump flags]                       dump one or more databases
+dbdr restore [restore flags]            load artifacts into a server
+dbdr list-databases [connection flags]  print database names, one per line
+dbdr --version | -version | -v          print version, commit, build date
+```
+
+Running `dbdr`, `dbdr restore` or `dbdr list-databases` with no
+arguments prints that command's full help.
+
+## A.2 The password
+
+There is no password flag. In order, `dbdr` uses:
+
+1. the `DBDR_PASSWORD` environment variable, if it is set and not empty;
+2. a prompt with echo turned off, if standard input is a terminal;
+3. one line read from standard input, without its trailing newline.
+
+## A.3 Dump flags
+
+| Flag | Alias | Default | Meaning |
+|---|---|---|---|
+| `--database` | `-db` | (required) | Database to dump. Several are comma-separated. `all` means every database `list-databases` would show, and can't be combined with names. |
+| `--username` | `-un` | (required) | |
+| `--hostname` | `-hn` | `localhost` | |
+| `--port-number` | `-pn` | by engine: 9000, 5432, 3306 | |
+| `--engine` | `-e` | `clickhouse` | `clickhouse`, `postgres` or `mysql` (a stub) |
+| `--http-port` | | `8123` | ClickHouse HTTP port, used only for native data |
+| `--only` | | both | `schema` or `data` |
+| `--format` | `-fmt` | `sql` | `sql`, `native` or `portable` |
+| `--output` | `-o` | see A.6 | |
+| `--compress` | | `none` | `none`, `gzip` (also `gz`), or `zip` |
+| `--split-insert-size` | | single-row | rows per `INSERT` |
+| `--data-compact` | | `true` | `false` puts one row per line, indented |
+| `--dump-mv-data` | | `false` | dump materialized view data as a snapshot (A.8) |
+| `--add-drop-statement` | | `false` | put `DROP ... IF EXISTS` before each `CREATE` |
+| `--fetch-batch-size` | | `100000` | rows per piece or range for large tables |
+| `--fetch-retries` | | `5` | retries per piece on a network error; `0` means none |
+
+Rules that `config.Parse` enforces:
+
+- `--format=native` requires `--only=data` and refuses `--compress=gzip`.
+- `--format=portable` requires `--only=schema` or `--only=data`.
+- `--split-insert-size` and `--fetch-batch-size` must be positive when
+  given. `--fetch-retries` must not be negative.
+- For Postgres, `--format=sql` requires `--only=schema`. The SQL data
+  path isn't implemented yet.
+
+## A.4 Restore flags
+
+| Flag | Alias | Default | Meaning |
+|---|---|---|---|
+| `--username` | `-un` | (required) | |
+| `--hostname` | `-hn` | `localhost` | |
+| `--port-number` | `-pn` | by engine: 9000, 5432, 3306 | the destination engine's port |
+| `--http-port` | | `8123` | ClickHouse HTTP port, for native data |
+| `--engine` | `-e` | `clickhouse` | the destination engine |
+| `--schema` | `-s` | | a `.sql` or a `.dbschema` file |
+| `--data` | `-d` | | a `.zip` or a `.dbdata` file |
+| `--database` | `-db` | the schema's name | destination database, created by a portable schema restore if it doesn't exist; required for a `.dbdata` given without a schema |
+| `--fetch-retries` | | `5` | |
+
+At least one of `--schema` and `--data` is required. If both are
+given, both must be portable or both same-engine.
+
+## A.5 list-databases flags
+
+`--username`/`-un` (required), `--hostname`/`-hn`, `--port-number`/`-pn`
+(default chosen by engine), and `--engine`/`-e`. It leaves out
+`system`, `information_schema` and `default` on ClickHouse, and
+`template0` and `template1` on Postgres.
+
+## A.6 Artifacts and their names
+
+| Artifact | Contents | Default name |
+|---|---|---|
+| `.sql` | `CREATE` and/or `INSERT` text | `<db>_<ts>.sql` (one database), `dbdr_<ts>_<db>.sql` (several) |
+| `.sql.gz`, `.sql.zip` | the same, compressed as written | the extension is added to whatever name is used |
+| `.zip` (native) | one `<db>/<table>.native` entry per table with data; for Postgres the table part is `<schema>.<table>` | `dbdr_native_<ts>.zip` |
+| `.dbschema` | the schema IR as JSON (A.9) | `dbdr_portable_<ts>.dbschema` |
+| `.dbdata` | portable rows (A.10); small tables grouped | `dbdr_portable_<ts>.dbdata` |
+| `<base>_<table>.dbdata` | one large table's rows | next to the base file |
+
+`<ts>` is `yyyymmdd_hhmmss` in local time. When several databases are
+dumped, `_<db>` is inserted before the extension of every per-database
+file.
+
+## A.7 What each format includes
+
+| | `sql` (CH) | `sql` (PG) | `native` | `portable` |
+|---|---|---|---|---|
+| Tables | yes | yes | data only | yes |
+| Views | yes | yes | no data | **omitted** |
+| Materialized views | yes | `WITH NO DATA` | no data | **omitted** |
+| MV target tables' rows | only with `--dump-mv-data` | n/a | yes | yes |
+| Sequences | n/a | `CREATE` + `setval` | n/a | omitted |
+| Constraints, indexes | in DDL | yes | n/a | `OrderKey` only, as a plain index |
+| Column comments | in DDL | not written | n/a | yes, plus origin marker |
+| Restorable into | same engine | same engine | same engine | any engine |
+
+## A.8 SQL dump layout (ClickHouse)
+
+| Mode | Order of statements |
+|---|---|
+| `--only=schema` | `CREATE DATABASE`, then every `CREATE` in dependency order |
+| `--only=data` | every `INSERT` in dependency order; no DDL |
+| `--dump-mv-data` | for each entity in order: its `CREATE`, then its `INSERT`s |
+| default | `CREATE DATABASE`, every `CREATE`, a `-- Data` banner, every `INSERT`; MVs and their targets have no rows |
+
+With `--add-drop-statement`, a full dump also begins with a block that
+drops the views first, and each `CREATE` is preceded by its `DROP`.
+
+## A.9 The .dbschema format
+
+JSON for `schema.Database`:
+
+```json
+{
+  "Name": "shop",
+  "Tables": [
+    {
+      "Schema": "public",
+      "Name": "orders",
+      "Columns": [
+        { "Name": "id",
+          "Type": { "Kind": "int", "Width": 64 },
+          "Nullable": false,
+          "Default": { "SourceDialect": "postgres",
+                       "Text": "nextval('orders_id_seq'::regclass)" } }
+      ],
+      "OrderKey": ["id"]
+    }
+  ]
+}
+```
+
+`Schema`, `Width`, `Precision`, `Scale`, `Elem`, `Default`, `Comment`
+and `OrderKey` are left out when they are empty.
+
+## A.10 The .dbdata format
+
+```
+stream := table* 0x00
+table  := 0x01 str:name uvarint:ncols column{ncols} row* 0x00
+column := str:name str:kind uvarint:width uvarint:prec uvarint:scale
+          byte:hasElem [column:elem] byte:nullable
+row    := 0x01 value{ncols}
+value  := 0x00 | 0x01 payload
+str    := uvarint:len byte{len}
+```
+
+| Kind | Payload |
+|---|---|
+| `int`, `uint` | 8 bytes, big-endian |
+| `float` | 8 bytes, big-endian IEEE 754 |
+| `bool` | 1 byte |
+| `datetime` | 8 bytes, big-endian Unix nanoseconds |
+| `date` | 8 bytes, big-endian Unix nanoseconds of midnight UTC of the calendar date |
+| `string`, `bytes`, `uuid`, `inet`, `json`, `decimal` | `str` |
+| `array` | `uvarint:count`, then `count` payloads of the element kind (no NULL flags) |
+
+The format has no version number (see Exercise 6-1).
+
+## A.11 Type mapping
+
+| Kind | from ClickHouse | to ClickHouse | from Postgres | to Postgres |
+|---|---|---|---|---|
+| `int` 8/16/32/64 | `Int8`…`Int64`, `Int128`/`Int256` → 64 | `Int<w>` | `smallint`, `integer`, `bigint` | `smallint`, `integer`, `bigint` |
+| `uint` 8/16/32/64 | `UInt8`…`UInt64`, `UInt128`/`UInt256` → 64 | `UInt<w>` | (only via origin marker) | `smallint`, `integer`, `bigint`, `numeric(20,0)` |
+| `float` 32/64 | `Float32`, `Float64` | `Float<w>` | `real`, `double precision`, bare `numeric` | `real`, `double precision` |
+| `decimal` | `Decimal(p,s)` | `Decimal(p,s)` | `numeric(p,s)` | `numeric(p,s)` |
+| `string` | `String`, `Enum8/16` | `String` | `text`, `character varying`, `character` | `text` |
+| `bytes` | `FixedString(n)` | `String` | `bytea` | `bytea` |
+| `bool` | `Bool` | `Bool` | `boolean` | `boolean` |
+| `date` | `Date`, `Date32` | `Date` | `date` | `date` |
+| `datetime` | `DateTime`, `DateTime64(..)` | `DateTime` | `timestamp…` (with or without zone) | `timestamp` |
+| `uuid` | `UUID` | `UUID` | `uuid` | `uuid` |
+| `inet` | `IPv4`, `IPv6` | `String` | `inet`, `cidr` | `inet` |
+| `json` | — | `String` | `json`, `jsonb` | `jsonb` |
+| `array` | `Array(T)` | `Array(T)` | `T[]` | `T[]` |
+
+`Nullable(T)` and `LowCardinality(T)` are unwrapped. Anything not
+listed becomes `string`, with a warning.
+
+## A.12 Portable defaults
+
+Recognized, ignoring case and surrounding spaces: `now()`,
+`current_timestamp` (rendered as `now()`), `true`, `false`, `1`, `0`.
+Every other default is dropped with a warning. On Postgres, a column
+whose default was dropped also becomes nullable.
+
+## A.13 Exit status
+
+`0` on success, or when help was printed. `1` on any error, with the
+message `dbdr: <error>` on standard error. A dump that exits with `1`
+has removed every file it created. Files that belong to databases
+which finished earlier in a multi-database run are kept.

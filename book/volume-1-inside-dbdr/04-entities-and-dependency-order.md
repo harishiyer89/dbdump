@@ -1,0 +1,242 @@
+# Chapter 4 — Entities and Dependency Order
+
+A dump is a list of things to create, in an order that works. This
+chapter is about how each backend finds the things, how it orders
+them, and how it decides which of them have rows worth writing.
+
+## What an entity is
+
+Each backend has its own `entity` type in `entity.go`, holding exactly
+what that backend needs. The ClickHouse one looks like this, slightly
+trimmed:
+
+```go
+type entity struct {
+    Database    string
+    Name        string
+    Engine      string // "MergeTree", "View", "MaterializedView", ...
+    EngineFull  string
+    CreateQuery string // verbatim from system.tables
+    SortingKey  string // "product_id, order_date, id"
+    MVTarget    string // a materialized view's TO table, if any
+    dependsOn   map[string]struct{}
+}
+```
+
+The ClickHouse backend doesn't build `CREATE` statements itself. The
+server already has the exact text in `system.tables.create_table_query`,
+so the backend copies it. Postgres has no such column, so its entity
+holds columns, constraints, indexes, view definitions and sequence
+state, and `ddl.go` builds the statements from those.
+
+## Introspection in ClickHouse
+
+All of it starts with one query:
+
+```sql
+SELECT name, engine, engine_full, create_table_query, sorting_key,
+       dependencies_database, dependencies_table
+FROM system.tables
+WHERE database = $1
+ORDER BY name
+```
+
+The two dependency columns have a catch, and the code points it out:
+they list the objects that depend **on** the current row, not the
+objects it depends on. `introspect` collects every row first, then
+turns each edge around once all the entities are known.
+
+ClickHouse records only one kind of edge there: a materialized view
+reading from a table. The other edges `dbdr` needs have to be dug out
+of DDL text, and `extraDependencies` does that:
+
+| Engine | Edge found by |
+|---|---|
+| `MaterializedView` | the `TO <target>` clause (`mvToClauseRe`, searched only in the text before `AS SELECT`) and the `FROM`/`JOIN` tables in its query |
+| `View` | the `FROM`/`JOIN` tables in its query (`selectSourceRefs`) |
+| `Distributed` | the local table named in `engine_full` |
+| `Dictionary` | the `SOURCE(CLICKHOUSE(TABLE '...'))` table |
+
+These are regular expressions, not a SQL parser. They are good enough
+for the DDL ClickHouse itself produces, and they ignore references to
+other databases, which are out of scope for a dump of this one. If a
+view ever comes out before something it reads from, start here, and
+add the offending `CREATE` text to `introspect_test.go` as a new case.
+
+One more rule applies during introspection. Tables named `.inner.` or
+`.inner_id.` are skipped. They hold the storage of materialized views
+that have no `TO` clause, and ClickHouse creates them afresh, with a
+new UUID, whenever the view's `CREATE` runs. Dumping them separately
+would leave an orphan table after every restore.
+
+## Introspection in Postgres
+
+Postgres keeps much more in its catalog, so `introspect` runs a series
+of narrow queries, each one adding to the same slice of entities:
+
+```go
+entities, oidByKey, err := introspectRelations(ctx, conn)
+introspectColumns(ctx, conn, entities)
+introspectConstraintsAndIndexes(ctx, conn, entities)
+introspectPrimaryKeys(ctx, conn, entities)
+introspectViewDefs(ctx, conn, entities)
+seqEntities, err := introspectOwnedSequences(ctx, conn, entities)
+entities = append(entities, seqEntities...)
+introspectDependencies(ctx, conn, entities, oidByKey)
+introspectForeignKeyDependencies(ctx, conn, entities)
+```
+
+To capture something new, such as triggers or `COMMENT ON TABLE`, add
+one more function to this list. Don't widen an existing query. Small
+passes are easier to test and easier to reason about when one of them
+breaks.
+
+Postgres has namespaces, so entities are keyed by `schema.name`
+(`entity.key()`), not by bare name. System schemas and the per-session
+`pg_temp_*` schemas are excluded.
+
+## Ordering
+
+Both backends sort with the same algorithm, in `order.go`: Kahn's
+topological sort with ties broken alphabetically.
+
+```go
+for len(ready) > 0 {
+    sort.Strings(ready)
+    name := ready[0]
+    ready = ready[1:]
+    ordered = append(ordered, byName[name])
+    for _, dep := range dependents[name] {
+        inDegree[dep]--
+        if inDegree[dep] == 0 {
+            ready = append(ready, dep)
+        }
+    }
+}
+```
+
+Sorting `ready` on every iteration costs a little time and buys
+something worth much more. The same database always produces the same
+file, byte for byte, apart from the timestamp, so two dumps can be
+compared with `diff`. For `shop` the sort gives:
+
+```mermaid
+graph LR
+    DU[daily_units] --> MV[daily_units_mv]
+    O[orders] --> MV
+    O --> BO[big_orders]
+    P[products]
+```
+*Arrows point from a dependency to the object that needs it. The
+output order is `daily_units`, `orders`, `big_orders`,
+`daily_units_mv`, `products`. At each step it takes the
+alphabetically first object whose dependencies are all done.*
+
+A dependency on something outside the dump, such as a system table or
+another database, is ignored. If the sort can't finish because of a
+cycle, the leftover entities are appended alphabetically, and `Dump`
+writes a `-- warning: dependency cycle detected among: ...` line in the
+header instead of failing. A dump with a warning in it is still more
+use than no dump.
+
+Postgres adds one extra edge that the catalog doesn't record. A
+`SERIAL` column's sequence must exist before the table, because the
+column's default calls `nextval`. But `ALTER SEQUENCE ... OWNED BY`
+needs the table to exist already. So the sequence is created early,
+and every `OWNED BY` goes in a block at the end of the schema. You can
+see both in the Postgres schema dump of `shop`.
+
+## Which entities carry rows
+
+Ordering decides when an entity is created. A separate decision is
+whether its rows get written at all. In ClickHouse this comes down to
+two small functions, and most surprising behaviour traces back to one
+of them.
+
+`hasData` asks whether the engine stores rows of its own:
+
+```go
+func (e *entity) hasData() bool {
+    switch e.Engine {
+    case "View", "Distributed", "Dictionary", "Merge", "Buffer",
+        "LiveView", "WindowView", "GenerateRandom", "Null":
+        return false
+    }
+    if e.Engine == "MaterializedView" && e.MVTarget != "" {
+        return false
+    }
+    // Kafka, RabbitMQ, NATS, S3Queue: data comes from outside
+    ...
+    return true
+}
+```
+
+`shouldDumpData` adds the policy:
+
+```go
+func shouldDumpData(e *entity, dumpMVData bool, mvTargets map[string]bool) bool {
+    if !e.hasData() {
+        return false
+    }
+    if e.Engine == "MaterializedView" {
+        return dumpMVData
+    }
+    if mvTargets[e.Name] && !dumpMVData {
+        return false
+    }
+    return true
+}
+```
+
+With the default settings, neither a materialized view nor the table it
+writes to gets its rows dumped. They will be rebuilt by the view's
+trigger when the source rows are loaded again. That is why
+`daily_units` was missing from the SQL dump in Chapter 1, and why
+replaying it still gave the right totals.
+
+That only works if every `CREATE` runs before any `INSERT`, so `Dump`
+has three layouts, chosen by flags:
+
+| Flags | Layout |
+|---|---|
+| `--only=schema` or `--only=data` | a single pass of whichever was asked for |
+| `--dump-mv-data` | each entity's `CREATE` followed at once by its own rows: an exact snapshot, with no trigger involved |
+| (default) | every `CREATE`, then a `-- Data` banner, then every `INSERT` |
+
+If you change either predicate, think through all three layouts, and
+run `entity_shoulddumpdata_test.go`.
+
+The portable format has a different policy, and with good reason. It
+can't count on the destination having a trigger to rebuild anything,
+so it keeps every table that stores rows, including a materialized
+view's target table, and leaves out views and materialized views
+altogether. It prints a warning for each one it leaves out:
+
+```
+warning: shop.big_orders (View) has no portable equivalent, not included -- ...
+```
+
+Postgres needs none of this machinery. A Postgres materialized view
+has no trigger, and Postgres refuses `COPY` into one. So it is always
+created `WITH NO DATA` and refreshed after loading, as described in
+[Chapter 7](07-restore.md).
+
+## Exercises
+
+**Exercise 4-1.** Add a ClickHouse view that reads from another view,
+and a third view that joins the first two. Confirm the sort puts them
+in order. Then write the same case as a test in `order_test.go`, using
+hand-built entities and no server.
+
+**Exercise 4-2.** `mvToClauseRe` is applied only to the text before
+`AS SELECT`. Construct a materialized view whose query would fool the
+expression if it were applied to the whole statement. (Hint: a column
+or function name.)
+
+**Exercise 4-3.** Postgres records view dependencies in `pg_depend`
+through `pg_rewrite`, but a function used in a column default can
+depend on a table too. Design the extra pass that would capture such an
+edge. What query would you write?
+
+**Exercise 4-4.** Make `topoSort` report *which* edge closes a cycle,
+not just which entities are involved, and print it in the dump header.
