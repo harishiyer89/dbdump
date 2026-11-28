@@ -7,18 +7,9 @@ import (
 	"os"
 	"strings"
 
-	"github.com/littlebitlabs/dbdump/internal/config"
-	"github.com/littlebitlabs/dbdump/internal/dumper"
+	"github.com/harishiyer89/dbdump/internal/config"
+	"github.com/harishiyer89/dbdump/internal/dumper"
 )
-
-// listDatabasesDefaultPorts mirrors internal/config's per-engine default
-// ports (unexported there, so duplicated here rather than making the main
-// dump command's default-port table a public API just for this).
-var listDatabasesDefaultPorts = map[config.DatabaseType]int{
-	config.ClickHouse: 9000,
-	config.Postgres:   5432,
-	config.MySQL:      3306,
-}
 
 // listDatabasesArgs holds the parsed flags for the `dbdr list-databases`
 // subcommand.
@@ -108,7 +99,7 @@ func parseListDatabasesArgs(args []string) (*listDatabasesArgs, error) {
 		la.Port = port2
 	}
 	if la.Port == 0 {
-		la.Port = listDatabasesDefaultPorts[la.DatabaseType]
+		la.Port = config.DefaultPort(la.DatabaseType)
 	}
 
 	return la, nil

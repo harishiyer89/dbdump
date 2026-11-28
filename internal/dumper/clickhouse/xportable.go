@@ -14,6 +14,7 @@ import (
 	"io"
 	"os"
 	"reflect"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -21,10 +22,10 @@ import (
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 	"github.com/shopspring/decimal"
 
-	"github.com/littlebitlabs/dbdump/internal/compress"
-	"github.com/littlebitlabs/dbdump/internal/config"
-	"github.com/littlebitlabs/dbdump/internal/portable"
-	"github.com/littlebitlabs/dbdump/internal/schema"
+	"github.com/harishiyer89/dbdump/internal/compress"
+	"github.com/harishiyer89/dbdump/internal/config"
+	"github.com/harishiyer89/dbdump/internal/portable"
+	"github.com/harishiyer89/dbdump/internal/schema"
 )
 
 // bufSize is the buffer size portable-format output files are wrapped
@@ -105,7 +106,10 @@ func toSchemaTables(tables []*entity, columnsByTable map[string][]chColumn) []sc
 	out := make([]schema.Table, 0, len(tables))
 	for _, e := range tables {
 		var cols []schema.Column
-		var orderKey []string
+		var flaggedKey, names []string
+		for _, c := range columnsByTable[e.Name] {
+			names = append(names, c.Name)
+		}
 		for _, c := range columnsByTable[e.Name] {
 			t, nullable, ok := schema.ParseCHType(c.Type)
 			if !ok {
@@ -128,8 +132,16 @@ func toSchemaTables(tables []*entity, columnsByTable map[string][]chColumn) []sc
 			}
 			cols = append(cols, col)
 			if c.IsOrderKey {
-				orderKey = append(orderKey, c.Name)
+				flaggedKey = append(flaggedKey, c.Name)
 			}
+		}
+		// The sorting key's own text gives the key's column order;
+		// system.columns only says *whether* a column is in the key, and
+		// lists columns in table order (bug 0002). The flags remain the
+		// fallback for a key that names no column at all.
+		orderKey := orderKeyColumns(splitTopLevelExpressions(e.SortingKey), names)
+		if len(orderKey) == 0 {
+			orderKey = flaggedKey
 		}
 		out = append(out, schema.Table{Name: e.Name, Columns: cols, OrderKey: orderKey})
 	}
@@ -166,7 +178,7 @@ func (d *Dumper) DumpPortableSchema(ctx context.Context, w io.Writer, cfg *confi
 // other than restarting the whole table) -- so a billion-row table is
 // neither one unbroken query nor one huge file to move whole, and a
 // transient failure only costs that table's progress.
-func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *config.Config) ([]string, error) {
+func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *config.Config) (written []string, err error) {
 	if d.conn == nil {
 		return nil, fmt.Errorf("clickhouse: not connected")
 	}
@@ -186,10 +198,25 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 		chunkSize = defaultFetchBatchSize
 	}
 
-	var written []string
 	var group *portable.Writer
 	var groupFile io.WriteCloser
 	var groupBuf *bufio.Writer
+	groupClosed := false
+
+	// On any failure every file this dump created is removed: a .dbdata
+	// file cut off mid-table still decodes as a clean, shorter stream,
+	// and `dbdr restore` would load it as if it were complete (bug 0001).
+	var created compress.Created
+	defer func() {
+		if err == nil {
+			return
+		}
+		if groupFile != nil && !groupClosed {
+			_ = groupFile.Close()
+		}
+		_ = created.RemoveAll()
+		written = nil
+	}()
 	openGroup := func() error {
 		if group != nil {
 			return nil
@@ -204,6 +231,7 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 		// ~65x slower than a buffered writer on a 100k-row chunk.
 		groupBuf = bufio.NewWriterSize(wc, bufSize)
 		group, groupFile = portable.NewWriter(groupBuf), wc
+		created.Add(actualPath)
 		written = append(written, actualPath)
 		return nil
 	}
@@ -234,6 +262,7 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 		if err != nil {
 			return written, fmt.Errorf("create %q: %w", tablePath, err)
 		}
+		created.Add(actualPath)
 		bw := bufio.NewWriterSize(wc, bufSize)
 		pw := portable.NewWriter(bw)
 		n, err := dumpOneTablePortable(ctx, d, pw, e, cols, cfg, rowCount, chunkSize)
@@ -263,6 +292,7 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 		if err := groupBuf.Flush(); err != nil {
 			return written, fmt.Errorf("flush %q: %w", outputBase, err)
 		}
+		groupClosed = true
 		if err := groupFile.Close(); err != nil {
 			return written, fmt.Errorf("finalize %q: %w", outputBase, err)
 		}
@@ -721,3 +751,43 @@ func chGoArray(v any, t schema.Type) (any, error) {
 		return out.Interface(), nil
 	}
 }
+
+// orderKeyColumns returns the columns of a sorting key, in key order.
+// keyExprs is the key split into top-level expressions (see
+// splitTopLevelExpressions); columns are the table's column names.
+//
+// An expression that is itself a column name (optionally backticked)
+// contributes that column. Any other expression, e.g.
+// toStartOfMonth(created_at), contributes each column it mentions as a
+// whole identifier, in the order they appear. A column already taken by
+// an earlier expression is not repeated.
+func orderKeyColumns(keyExprs []string, columns []string) []string {
+	known := make(map[string]bool, len(columns))
+	for _, c := range columns {
+		known[c] = true
+	}
+	seen := map[string]bool{}
+	var out []string
+	add := func(name string) {
+		if known[name] && !seen[name] {
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	for _, expr := range keyExprs {
+		if name := unquoteIdent(expr); known[name] {
+			add(name)
+			continue
+		}
+		for _, ident := range identifierRe.FindAllString(expr, -1) {
+			add(unquoteIdent(ident))
+		}
+	}
+	return out
+}
+
+// identifierRe matches a backticked identifier or a bare word -- every
+// token in an expression that could name a column. Function names and
+// keywords match too, but are discarded by orderKeyColumns because they
+// aren't columns of the table.
+var identifierRe = regexp.MustCompile("`(?:[^`]|``)+`|[A-Za-z_][A-Za-z0-9_]*")

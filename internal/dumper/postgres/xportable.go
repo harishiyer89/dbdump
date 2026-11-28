@@ -16,10 +16,10 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/littlebitlabs/dbdump/internal/compress"
-	"github.com/littlebitlabs/dbdump/internal/config"
-	"github.com/littlebitlabs/dbdump/internal/portable"
-	"github.com/littlebitlabs/dbdump/internal/schema"
+	"github.com/harishiyer89/dbdump/internal/compress"
+	"github.com/harishiyer89/dbdump/internal/config"
+	"github.com/harishiyer89/dbdump/internal/portable"
+	"github.com/harishiyer89/dbdump/internal/schema"
 )
 
 // bufSize is the buffer size portable-format output files are wrapped
@@ -110,7 +110,7 @@ func (d *Dumper) DumpPortableSchema(ctx context.Context, w io.Writer, cfg *confi
 // Postgres chunking) -- so a billion-row table is neither one unbroken
 // query nor one huge file to move whole, and a transient failure only
 // costs that table's progress.
-func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *config.Config) ([]string, error) {
+func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *config.Config) (written []string, err error) {
 	conn, err := d.ensureDB(ctx, cfg.Database)
 	if err != nil {
 		return nil, err
@@ -127,10 +127,25 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 		chunkSize = defaultFetchBatchSize
 	}
 
-	var written []string
 	var group *portable.Writer
 	var groupFile io.WriteCloser
 	var groupBuf *bufio.Writer
+	groupClosed := false
+
+	// On any failure every file this dump created is removed: a .dbdata
+	// file cut off mid-table still decodes as a clean, shorter stream,
+	// and `dbdr restore` would load it as if it were complete (bug 0001).
+	var created compress.Created
+	defer func() {
+		if err == nil {
+			return
+		}
+		if groupFile != nil && !groupClosed {
+			_ = groupFile.Close()
+		}
+		_ = created.RemoveAll()
+		written = nil
+	}()
 	openGroup := func() error {
 		if group != nil {
 			return nil
@@ -141,6 +156,7 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 		}
 		groupBuf = bufio.NewWriterSize(wc, bufSize)
 		group, groupFile = portable.NewWriter(groupBuf), wc
+		created.Add(actualPath)
 		written = append(written, actualPath)
 		return nil
 	}
@@ -171,6 +187,7 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 		if err != nil {
 			return written, fmt.Errorf("create %q: %w", tablePath, err)
 		}
+		created.Add(actualPath)
 		bw := bufio.NewWriterSize(wc, bufSize)
 		pw := portable.NewWriter(bw)
 		n, err := dumpOneTablePortable(ctx, conn, pw, e, cols, cfg, rowCount, chunkSize)
@@ -200,6 +217,7 @@ func (d *Dumper) DumpPortableData(ctx context.Context, outputBase string, cfg *c
 		if err := groupBuf.Flush(); err != nil {
 			return written, fmt.Errorf("flush %q: %w", outputBase, err)
 		}
+		groupClosed = true
 		if err := groupFile.Close(); err != nil {
 			return written, fmt.Errorf("finalize %q: %w", outputBase, err)
 		}

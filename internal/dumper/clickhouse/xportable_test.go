@@ -3,8 +3,8 @@ package clickhouse
 import (
 	"testing"
 
-	"github.com/littlebitlabs/dbdump/internal/config"
-	"github.com/littlebitlabs/dbdump/internal/schema"
+	"github.com/harishiyer89/dbdump/internal/config"
+	"github.com/harishiyer89/dbdump/internal/schema"
 )
 
 // TestPortableSchemaDatabaseName_CfgOverridesDBName guards against a

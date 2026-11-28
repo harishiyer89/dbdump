@@ -25,8 +25,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
-	"github.com/littlebitlabs/dbdump/internal/config"
-	"github.com/littlebitlabs/dbdump/internal/dumper"
+	"github.com/harishiyer89/dbdump/internal/config"
+	"github.com/harishiyer89/dbdump/internal/dumper"
 )
 
 func init() {

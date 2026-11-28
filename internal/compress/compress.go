@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/littlebitlabs/dbdump/internal/config"
+	"github.com/harishiyer89/dbdump/internal/config"
 )
 
 // Open creates the output file at path and, if compression is requested,

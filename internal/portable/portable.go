@@ -26,7 +26,7 @@ import (
 	"io"
 	"math"
 
-	"github.com/littlebitlabs/dbdump/internal/schema"
+	"github.com/harishiyer89/dbdump/internal/schema"
 )
 
 // Writer streams tables and their rows in the portable format.
@@ -332,7 +332,16 @@ func encodeValue(w io.Writer, t schema.Type, v any) error {
 		}
 		return writeByte(w, 0)
 
-	case schema.KindDate, schema.KindDateTime:
+	case schema.KindDate:
+		// A date is a calendar date, not an instant: stored as midnight
+		// UTC of the date as the source saw it (bug 0005).
+		nanos, err := toDateUnixNano(v)
+		if err != nil {
+			return err
+		}
+		return writeInt64(w, nanos)
+
+	case schema.KindDateTime:
 		nanos, err := toUnixNano(v)
 		if err != nil {
 			return err

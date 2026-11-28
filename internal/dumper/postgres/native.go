@@ -45,7 +45,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/littlebitlabs/dbdump/internal/config"
+	"github.com/harishiyer89/dbdump/internal/config"
 )
 
 // maxNativeRanges bounds how many chunks a single table is split into,
@@ -70,7 +70,7 @@ var pgCopyTrailer = []byte{0xff, 0xff}
 // Views have no storage; materialized views are excluded here too (see
 // entity.hasData) since COPY is rejected against them -- Finalize
 // repopulates them after restore instead.
-func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Config) ([]string, error) {
+func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Config) (written []string, err error) {
 	conn, err := d.ensureDB(ctx, cfg.Database)
 	if err != nil {
 		return nil, err
@@ -90,7 +90,19 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 	if err != nil {
 		return nil, fmt.Errorf("create %q: %w", zipPath, err)
 	}
-	defer f.Close()
+	// On any failure the archive is removed, not left behind: a zip whose
+	// central directory was written on the way out looks complete, and
+	// `dbdr restore` would load its truncated entries (bug 0001).
+	defer func() {
+		closeErr := f.Close()
+		if err == nil && closeErr != nil {
+			err = fmt.Errorf("close %q: %w", zipPath, closeErr)
+		}
+		if err != nil {
+			_ = os.Remove(zipPath)
+			written = nil
+		}
+	}()
 
 	zw := zip.NewWriter(f)
 	method := zip.Store
@@ -98,7 +110,6 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 		method = zip.Deflate
 	}
 
-	var written []string
 	for _, e := range ordered {
 		if !e.hasData() {
 			continue

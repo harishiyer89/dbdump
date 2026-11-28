@@ -11,10 +11,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/littlebitlabs/dbdump/internal/compress"
-	"github.com/littlebitlabs/dbdump/internal/config"
-	"github.com/littlebitlabs/dbdump/internal/dumper"
-	"github.com/littlebitlabs/dbdump/internal/schema"
+	"github.com/harishiyer89/dbdump/internal/compress"
+	"github.com/harishiyer89/dbdump/internal/config"
+	"github.com/harishiyer89/dbdump/internal/dumper"
+	"github.com/harishiyer89/dbdump/internal/schema"
 )
 
 // restoreArgs holds the parsed flags for the `dbdr restore` subcommand.
@@ -63,7 +63,15 @@ func runRestore(args []string) error {
 	defer cancel()
 
 	fmt.Fprintf(os.Stderr, "connecting to %s at %s:%d as %q...\n", rargs.DatabaseType, rargs.Hostname, rargs.Port, rargs.Username)
-	if err := d.Connect(ctx, connCfg); err != nil {
+	// Connect only has to prove the server is reachable with these
+	// credentials. The target database may not exist yet -- creating it is
+	// ApplyPortableSchema's (or a schema.sql's) job -- so connect without
+	// it: each backend then falls back to a database every server has
+	// ("default" / "postgres"). Every later call still gets connCfg, with
+	// the real target in Database, and addresses it explicitly.
+	connectCfg := *connCfg
+	connectCfg.Database = ""
+	if err := d.Connect(ctx, &connectCfg); err != nil {
 		return err
 	}
 	defer d.Close()
@@ -342,7 +350,7 @@ func parseRestoreArgs(args []string) (*restoreArgs, error) {
 	fs.StringVar(&hostname2, "hn", "", "Alias for --hostname")
 
 	var port, port2 int
-	fs.IntVar(&port, "port-number", 9000, "Native protocol port (used to apply --schema)")
+	fs.IntVar(&port, "port-number", 0, "Port to connect on (default depends on --engine: 9000 clickhouse, 5432 postgres, 3306 mysql)")
 	fs.IntVar(&port2, "pn", 0, "Alias for --port-number")
 
 	var httpPort int
@@ -392,6 +400,9 @@ func parseRestoreArgs(args []string) (*restoreArgs, error) {
 	if port2 != 0 {
 		ra.Port = port2
 	}
+	if ra.Port == 0 {
+		ra.Port = config.DefaultPort(ra.DatabaseType)
+	}
 	ra.HTTPPort = httpPort
 
 	if ra.Username == "" {
@@ -439,7 +450,8 @@ Usage:
 
 Flags:
   --hostname, -hn          Host/IP of the database server (default "localhost")
-  --port-number, -pn       Native protocol port, used to apply --schema (default 9000)
+  --port-number, -pn       Port to connect on (default depends on --engine: 9000,
+                           5432 or 3306)
   --http-port              HTTP port, used to load --data (default 8123)
   --engine, -e             clickhouse | postgres | mysql (default "clickhouse")
                            For a portable restore, this is the destination -- it can

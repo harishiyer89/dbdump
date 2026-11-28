@@ -44,6 +44,14 @@ const (
 
 const defaultHTTPPort = 8123
 
+// DefaultPort returns the conventional port for engine t (ClickHouse's
+// native protocol port, Postgres's and MySQL's server ports), or 0 for an
+// unknown engine. Every subcommand that connects uses this when no port is
+// given, so dump, restore and list-databases always agree.
+func DefaultPort(t DatabaseType) int {
+	return defaultPorts[t]
+}
+
 // Config holds all settings for a single dump run.
 type Config struct {
 	// Database is the database currently being dumped. For a multi-database
@@ -285,7 +293,7 @@ func (c *Config) applyDefaultsAndValidate() error {
 	}
 
 	if c.Port == 0 {
-		c.Port = defaultPorts[c.DatabaseType]
+		c.Port = DefaultPort(c.DatabaseType)
 	}
 
 	if c.SplitInsertSize < 1 {

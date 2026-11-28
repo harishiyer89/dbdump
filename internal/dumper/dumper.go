@@ -8,8 +8,8 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/littlebitlabs/dbdump/internal/config"
-	"github.com/littlebitlabs/dbdump/internal/schema"
+	"github.com/harishiyer89/dbdump/internal/config"
+	"github.com/harishiyer89/dbdump/internal/schema"
 )
 
 // Dumper connects to a target database and writes a full schema+data dump.

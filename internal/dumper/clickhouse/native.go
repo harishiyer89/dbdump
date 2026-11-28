@@ -16,7 +16,7 @@ import (
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 
-	"github.com/littlebitlabs/dbdump/internal/config"
+	"github.com/harishiyer89/dbdump/internal/config"
 )
 
 // maxNativeRanges bounds how many chunks a single table is split into,
@@ -45,7 +45,7 @@ const maxNativeRanges = 256
 // don't depend on each other, a failed range is trivially safe to retry
 // (same bounds, same query) and could in principle be fetched concurrently
 // (not done yet).
-func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Config) ([]string, error) {
+func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Config) (written []string, err error) {
 	if d.conn == nil {
 		return nil, fmt.Errorf("clickhouse: not connected")
 	}
@@ -65,7 +65,19 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 	if err != nil {
 		return nil, fmt.Errorf("create %q: %w", zipPath, err)
 	}
-	defer f.Close()
+	// On any failure the archive is removed, not left behind: a zip whose
+	// central directory was written on the way out looks complete, and
+	// `dbdr restore` would load its truncated entries (bug 0001).
+	defer func() {
+		closeErr := f.Close()
+		if err == nil && closeErr != nil {
+			err = fmt.Errorf("close %q: %w", zipPath, closeErr)
+		}
+		if err != nil {
+			_ = os.Remove(zipPath)
+			written = nil
+		}
+	}()
 
 	zw := zip.NewWriter(f)
 
@@ -76,7 +88,6 @@ func (d *Dumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Con
 
 	client := &http.Client{}
 
-	var written []string
 	for _, e := range ordered {
 		if !shouldDumpData(e, cfg.DumpMVData, mvTargets) {
 			continue
@@ -220,15 +231,49 @@ func computeRangeBoundaries(ctx context.Context, conn driver.Conn, e *entity, sp
 		return nil, fmt.Errorf("expected an array result from quantiles(), got %s", arr.Kind())
 	}
 
+	elemType := quantileElemType(columnTypes[0].DatabaseTypeName())
 	var boundaries []string
 	for i := 0; i < arr.Len(); i++ {
-		literal := formatValue(arr.Index(i).Interface())
+		literal := formatRangeBoundary(arr.Index(i).Interface(), elemType)
 		if len(boundaries) > 0 && boundaries[len(boundaries)-1] == literal {
 			continue // duplicate boundary (heavy skew in the key's distribution); collapses into the previous range
 		}
 		boundaries = append(boundaries, literal)
 	}
 	return boundaries, nil
+}
+
+// quantileElemType returns the element type of a quantiles() result
+// type such as "Array(Nullable(Date))", with any Nullable/LowCardinality
+// wrappers removed ("Date"). A non-array type is returned unwrapped.
+func quantileElemType(chType string) string {
+	t := strings.TrimSpace(chType)
+	if strings.HasPrefix(t, "Array(") && strings.HasSuffix(t, ")") {
+		t = t[len("Array(") : len(t)-1]
+	}
+	for {
+		switch {
+		case strings.HasPrefix(t, "Nullable(") && strings.HasSuffix(t, ")"):
+			t = t[len("Nullable(") : len(t)-1]
+		case strings.HasPrefix(t, "LowCardinality(") && strings.HasSuffix(t, ")"):
+			t = t[len("LowCardinality(") : len(t)-1]
+		default:
+			return t
+		}
+	}
+}
+
+// formatRangeBoundary renders one quantiles() value as a SQL literal that
+// compares correctly against a key column of type chType. clickhouse-go
+// hands a Date back as a time.Time, and formatValue writes every
+// time.Time with a time part, which ClickHouse refuses to compare against
+// a Date (bug 0001) -- so dates are written as dates. Every other type is
+// formatted exactly as before.
+func formatRangeBoundary(v any, chType string) string {
+	if t, ok := v.(time.Time); ok && (chType == "Date" || chType == "Date32") {
+		return quoteString(t.Format("2006-01-02"))
+	}
+	return formatValue(v)
 }
 
 // buildRangePredicates turns a sequence of boundary values for splitExpr

@@ -307,3 +307,13 @@ func TestSplitDatabases(t *testing.T) {
 		}
 	}
 }
+
+// Bug 0004: one exported source of truth for each engine's default port.
+func TestDefaultPort(t *testing.T) {
+	cases := map[DatabaseType]int{ClickHouse: 9000, Postgres: 5432, MySQL: 3306, "nosuch": 0}
+	for engine, want := range cases {
+		if got := DefaultPort(engine); got != want {
+			t.Errorf("DefaultPort(%q) = %d, want %d", engine, got, want)
+		}
+	}
+}

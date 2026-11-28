@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/littlebitlabs/dbdump/internal/schema"
+	"github.com/harishiyer89/dbdump/internal/schema"
 )
 
 func TestRoundTrip(t *testing.T) {

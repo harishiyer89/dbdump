@@ -12,12 +12,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/littlebitlabs/dbdump/internal/config"
-	"github.com/littlebitlabs/dbdump/internal/dumper"
+	"github.com/harishiyer89/dbdump/internal/config"
+	"github.com/harishiyer89/dbdump/internal/dumper"
 
-	_ "github.com/littlebitlabs/dbdump/internal/dumper/clickhouse"
-	_ "github.com/littlebitlabs/dbdump/internal/dumper/mysql"
-	_ "github.com/littlebitlabs/dbdump/internal/dumper/postgres"
+	_ "github.com/harishiyer89/dbdump/internal/dumper/clickhouse"
+	_ "github.com/harishiyer89/dbdump/internal/dumper/mysql"
+	_ "github.com/harishiyer89/dbdump/internal/dumper/postgres"
 )
 
 func main() {
@@ -174,6 +174,7 @@ func dumpPortableSchema(ctx context.Context, d dumper.Dumper, cfg *config.Config
 		dumpErr := d.DumpPortableSchema(ctx, bw, cfg)
 		flushErr := bw.Flush()
 		closeErr := wc.Close()
+		discardOnFailure(actualPath, dumpErr, flushErr, closeErr)
 
 		if dumpErr != nil {
 			fmt.Fprintln(os.Stderr)
@@ -246,6 +247,7 @@ func dumpCombined(ctx context.Context, d dumper.Dumper, cfg *config.Config) erro
 
 	flushErr := bw.Flush()
 	closeErr := wc.Close()
+	discardOnFailure(actualPath, dumpErr, flushErr, closeErr)
 
 	if dumpErr != nil {
 		return dumpErr
@@ -280,6 +282,7 @@ func dumpSplit(ctx context.Context, d dumper.Dumper, cfg *config.Config) error {
 		dumpErr := d.Dump(ctx, bw, cfg)
 		flushErr := bw.Flush()
 		closeErr := wc.Close()
+		discardOnFailure(actualPath, dumpErr, flushErr, closeErr)
 
 		if dumpErr != nil {
 			fmt.Fprintln(os.Stderr)
@@ -299,4 +302,20 @@ func dumpSplit(ctx context.Context, d dumper.Dumper, cfg *config.Config) error {
 
 	fmt.Fprintf(os.Stderr, "done in %s\n", time.Since(overallStart).Round(time.Millisecond))
 	return nil
+}
+
+// discardOnFailure removes the output file at path if any step of writing
+// it failed. A truncated dump that still ends cleanly -- a gzip stream
+// with a valid trailer, a SQL file whose last statement is complete --
+// looks finished, and would restore part of a database without warning
+// (bug 0001). The progress lines on stderr still show how far it got.
+func discardOnFailure(path string, errs ...error) {
+	for _, err := range errs {
+		if err != nil {
+			if rmErr := os.Remove(path); rmErr != nil && !os.IsNotExist(rmErr) {
+				fmt.Fprintf(os.Stderr, "warning: could not remove incomplete output %s: %v\n", path, rmErr)
+			}
+			return
+		}
+	}
 }

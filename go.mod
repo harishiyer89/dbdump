@@ -1,4 +1,4 @@
-module github.com/littlebitlabs/dbdump
+module github.com/harishiyer89/dbdump
 
 go 1.25.3
 

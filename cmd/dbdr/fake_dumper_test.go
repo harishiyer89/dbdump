@@ -1,0 +1,134 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+
+	"github.com/harishiyer89/dbdump/internal/config"
+	"github.com/harishiyer89/dbdump/internal/dumper"
+	"github.com/harishiyer89/dbdump/internal/schema"
+)
+
+// fakeEngine is registered as a dumper so the command's own logic can be
+// tested without a database server.
+// Registered under MySQL, whose real backend is only a stub: config.Parse
+// accepts only real engine names, and the test binary's init runs after
+// the stub's, so this registration replaces it here and nowhere else.
+const fakeEngine = config.MySQL
+
+type fakeDumper struct {
+	mu sync.Mutex
+
+	connectDatabase string // cfg.Database seen by Connect
+	applyDatabase   string // cfg.Database seen by ApplyPortableSchema
+	dumpErr         error  // returned by Dump/DumpPortableSchema after writing some bytes
+}
+
+var lastFake *fakeDumper
+
+func init() {
+	dumper.Register(fakeEngine, func() dumper.Dumper {
+		lastFake = &fakeDumper{dumpErr: fakeDumpErr}
+		return lastFake
+	})
+}
+
+var fakeDumpErr error
+
+func (f *fakeDumper) Connect(ctx context.Context, cfg *config.Config) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.connectDatabase = cfg.Database
+	return nil
+}
+func (f *fakeDumper) Close() error { return nil }
+func (f *fakeDumper) Dump(ctx context.Context, w io.Writer, cfg *config.Config) error {
+	_, _ = io.WriteString(w, "-- dbdr: partial\nCREATE TABLE t (a Int8);\n")
+	return f.dumpErr
+}
+func (f *fakeDumper) DumpPortableSchema(ctx context.Context, w io.Writer, cfg *config.Config) error {
+	_, _ = io.WriteString(w, `{"Name":"partial"`)
+	return f.dumpErr
+}
+func (f *fakeDumper) DumpPortableData(ctx context.Context, outputBase string, cfg *config.Config) ([]string, error) {
+	return nil, nil
+}
+func (f *fakeDumper) ApplyPortableSchema(ctx context.Context, cfg *config.Config, db *schema.Database) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.applyDatabase = cfg.Database
+	return nil
+}
+func (f *fakeDumper) LoadPortableData(ctx context.Context, cfg *config.Config, r io.Reader) error {
+	return nil
+}
+func (f *fakeDumper) ListDatabases(ctx context.Context) ([]string, error) { return nil, nil }
+func (f *fakeDumper) DumpNative(ctx context.Context, zipPath string, cfg *config.Config) ([]string, error) {
+	return nil, nil
+}
+func (f *fakeDumper) Exec(ctx context.Context, statement string) error { return nil }
+func (f *fakeDumper) RestoreNative(ctx context.Context, cfg *config.Config, database, table string, open func() (io.ReadCloser, error)) error {
+	return nil
+}
+func (f *fakeDumper) Finalize(ctx context.Context, cfg *config.Config) error { return nil }
+
+// Bug 0001: a failed SQL dump must not leave a complete-looking file.
+func TestFailedSQLDumpRemovesOutput(t *testing.T) {
+	t.Setenv("DBDR_PASSWORD", "x")
+	fakeDumpErr = errors.New("server went away")
+	defer func() { fakeDumpErr = nil }()
+
+	for _, tc := range []struct {
+		name string
+		args func(out string) []string
+	}{
+		{"single database", func(out string) []string { return []string{"-e=mysql", "-un=u", "-db=a", "-o=" + out} }},
+		{"several databases", func(out string) []string { return []string{"-e=mysql", "-un=u", "-db=a,b", "-o=" + out} }},
+		{"gzip", func(out string) []string {
+			return []string{"-e=mysql", "-un=u", "-db=a", "--compress=gzip", "-o=" + out}
+		}},
+		{"portable schema", func(out string) []string {
+			return []string{"-e=mysql", "-un=u", "-db=a", "--only=schema", "-fmt=portable", "-o=" + out}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			out := filepath.Join(dir, "dump.sql")
+			if err := run(tc.args(out)); err == nil {
+				t.Fatal("run() succeeded, want the dump error")
+			}
+			entries, _ := os.ReadDir(dir)
+			for _, e := range entries {
+				t.Errorf("failed dump left %s behind", e.Name())
+			}
+		})
+	}
+}
+
+// Bug 0003: restore must connect without the target database, which may
+// not exist yet, and still apply the schema to the -db name.
+func TestRestoreConnectsWithoutTargetDatabase(t *testing.T) {
+	t.Setenv("DBDR_PASSWORD", "x")
+	dir := t.TempDir()
+	schemaPath := filepath.Join(dir, "shop.dbschema")
+	blob, _ := json.Marshal(schema.Database{Name: "shop"})
+	if err := os.WriteFile(schemaPath, blob, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := runRestore([]string{"-e=mysql", "-un=u", "-db=brand_new", "-s=" + schemaPath}); err != nil {
+		t.Fatalf("runRestore: %v", err)
+	}
+	if lastFake.connectDatabase != "" {
+		t.Errorf("Connect got Database %q, want \"\" (the target may not exist yet)", lastFake.connectDatabase)
+	}
+	if lastFake.applyDatabase != "brand_new" {
+		t.Errorf("ApplyPortableSchema got Database %q, want %q", lastFake.applyDatabase, "brand_new")
+	}
+}
