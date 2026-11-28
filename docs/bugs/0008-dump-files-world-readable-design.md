@@ -1,7 +1,7 @@
 # 0008 — Dump files are created readable by every local user (design)
 
 See the [research note](0008-dump-files-world-readable-research.md).
-**Status: proposed, awaiting approval. Not implemented.**
+**Status: approved 2026-11-28 and implemented.**
 
 ## Fix
 

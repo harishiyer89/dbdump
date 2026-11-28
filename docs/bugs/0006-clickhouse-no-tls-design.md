@@ -2,7 +2,7 @@
 
 See the [research note](0006-clickhouse-no-tls-research.md). The same
 flags fix [0007](0007-postgres-sslmode-prefer-design.md) for Postgres.
-**Status: proposed, awaiting approval. Not implemented.**
+**Status: approved 2026-11-28 and implemented.**
 
 ## Fix
 

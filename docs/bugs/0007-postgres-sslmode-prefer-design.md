@@ -1,7 +1,7 @@
 # 0007 — Postgres TLS silently falls back and is never verified (design)
 
 See the [research note](0007-postgres-sslmode-prefer-research.md).
-**Status: proposed, awaiting approval. Not implemented.**
+**Status: approved 2026-11-28 and implemented.**
 
 ## Fix
 
