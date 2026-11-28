@@ -45,3 +45,6 @@ go.work.sum
 *.gz
 *.zip
 
+
+# The book's example database is a fixture, not a dump; keep it tracked.
+!book/volume-1-inside-dbdr/shop-database.sql

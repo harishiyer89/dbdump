@@ -140,3 +140,9 @@ moves between engines, and proving that a copy is right.
 Each chapter ends with exercises. Some of them are a few minutes'
 work. Others are real features the program doesn't have yet, and a good
 answer to one of those would make a good pull request.
+
+## License
+
+This book and the `dbdr` source it describes are released under the BSD
+3-Clause License. See [LICENSE](../LICENSE). Copyright (c) 2026, Littlebit
+Labs.

@@ -840,6 +840,17 @@ go vet ./...
 go test ./...
 ```
 
+`make it` (or `scripts/integration.sh`) runs the integration round trips.
+It starts throwaway ClickHouse and Postgres containers on `127.0.0.1`, so it
+needs Docker. It loads the book's
+[`shop` fixture](book/volume-1-inside-dbdr/shop-database.sql), then dumps and
+restores it seven ways: ClickHouse sql, native and portable to ClickHouse
+and to Postgres, plus Postgres native and portable to Postgres and to
+ClickHouse. It then compares counts, sums and checksums on both sides.
+`scripts/integration.sh --help` lists the cases and the options. CI
+(`.github/workflows/ci.yml`) runs vet, the unit tests and the harness on
+every push to `main`/`dev` and on every pull request.
+
 ## Building release binaries
 
 `scripts/build.sh` cross-compiles for macOS, Linux, and Windows on both
@@ -865,3 +876,8 @@ VERSION=v1.2.3 scripts/build.sh       # pin the embedded version string
 Every run writes `dist/checksums.txt` (sha256, verifiable with `shasum -a
 256 -c checksums.txt` or `sha256sum -c checksums.txt`). Check the embedded
 version of any binary with `dbdr --version`.
+
+## License
+
+`dbdr` is released under the BSD 3-Clause License. See [LICENSE](LICENSE).
+Copyright (c) 2026, Littlebit Labs.
