@@ -1,4 +1,4 @@
-.PHONY: build build-all build-archives clean test vet tidy run
+.PHONY: build build-all build-archives clean test vet it tidy run
 
 # Build a binary for the host OS/arch into ./dist
 build:
@@ -20,6 +20,11 @@ test:
 
 vet:
 	@go vet ./...
+
+# Integration round trips against throwaway ClickHouse and Postgres
+# containers (needs docker); see scripts/integration.sh
+it:
+	@scripts/integration.sh
 
 tidy:
 	@go mod tidy

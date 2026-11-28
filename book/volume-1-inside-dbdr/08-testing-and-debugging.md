@@ -64,6 +64,24 @@ The totals to expect for `shop` are 250,000 orders, 1,749,985 units,
 250 days, 4 products and 500 customers. They are the same in both
 engines, by construction.
 
+A first version of that harness now exists as a shell script,
+`scripts/integration.sh` (`make it`), and CI runs it on every push. It
+uses Docker in place of `testcontainers-go`. It checks the totals above
+on both sources, then runs seven round trips: `ch-sql`, `ch-native`,
+`ch-portable-ch`, `ch-portable-pg`, `pg-native`, `pg-portable-pg` and
+`pg-portable-ch`. Every case prints its totals as `name=value` lines, so
+a failure names the total that differs:
+
+```
+FAIL ch-sql: totals differ (< source, > destination):
+< daily_units.units=1749985
+> daily_units.units=3499970
+```
+
+That one comes from breaking `shouldDumpData` so that it also dumps the
+target of a materialized view, the mistake Chapter 1 warns about.
+Moving the harness into Go tests behind a build tag is still open.
+
 ## Testing the retry path
 
 The retry loop is the hardest code to test, because the failures it
