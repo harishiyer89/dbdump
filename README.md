@@ -881,3 +881,38 @@ version of any binary with `dbdr --version`.
 
 `dbdr` is released under the BSD 3-Clause License. See [LICENSE](LICENSE).
 Copyright (c) 2026, Littlebit Labs.
+
+## Releasing
+
+Releases are cut by `.github/workflows/release.yml`. To publish one, tag
+a commit that is already on `main` and push the tag:
+
+```sh
+git tag -a v0.8.1 -m "v0.8.1: <summary>"
+git push origin v0.8.1
+```
+
+The workflow then:
+
+1. Rejects the tag unless it is `v<major>.<minor>.<super-minor>`, with
+   minor and super-minor between 1 and 99, and it points at a commit on
+   `main`.
+2. Runs the full CI: vet, unit tests and the integration harness.
+3. Runs `scripts/build.sh --archive` with `VERSION` set to the tag, and
+   checks that the Linux binary reports that version.
+4. Publishes a GitHub Release named after the tag. Its notes are
+   generated from the commits since the previous tag. It carries the six
+   archives, `checksums.txt` (the binaries inside them) and `SHA256SUMS`
+   (the archives themselves).
+5. On a public repository, attaches signed build provenance. It proves
+   which workflow run and commit produced each file:
+
+   ```sh
+   gh attestation verify dbdr_v0.8.1_linux_amd64.tar.gz --repo harishiyer89/dbdump
+   sha256sum -c SHA256SUMS --ignore-missing
+   ```
+
+For a dry run, start the workflow by hand from the Actions tab (Release,
+then Run workflow) on any branch. It runs the same checks and build and
+keeps the files as a workflow artifact for 14 days, but it publishes
+nothing.

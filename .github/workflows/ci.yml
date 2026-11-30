@@ -4,13 +4,18 @@ on:
   push:
     branches: [main, dev]
   pull_request:
+  # The release workflow calls this one, so a release is only built from a
+  # commit that passes the same checks.
+  workflow_call:
 
 # Least privilege: the jobs only read the repository.
 permissions:
   contents: read
 
+# event_name keeps a release's call of this workflow from cancelling, or
+# being cancelled by, an ordinary push run on the same ref.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
