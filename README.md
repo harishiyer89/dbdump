@@ -15,6 +15,19 @@ Currently implemented: **ClickHouse** (native TCP protocol, full
 are implemented; `--format=sql`'s data path is not yet). MySQL is wired
 into the CLI and backend registry but not yet implemented.
 
+## The book: *Hacking dbdr*
+
+The full guide to `dbdr` is a two-volume book, best read on the Littlebit
+Labs website:
+
+- **[Volume I, Inside dbdr](https://littlebitlabs.com/docs/dbdr/vol-1)**:
+  how the program works, for people who want to change it.
+- **[Volume II, dbdr in Production](https://littlebitlabs.com/docs/dbdr/vol-2)**:
+  backups, restores, moves between engines, and proving that a copy is
+  right, for people who run it.
+
+The Markdown source of the book lives in [`book/`](book/README.md).
+
 ## Usage
 
 ```
