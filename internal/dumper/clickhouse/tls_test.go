@@ -13,7 +13,7 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/harishiyer89/dbdump/internal/config"
+	"github.com/littlebitlabs/dbdr/internal/config"
 )
 
 // Bug 0006: native data must go over HTTPS when TLS is on, with the

@@ -58,8 +58,8 @@ engine.*
 The dotted edges are the only place `cmd/dbdr` names a backend:
 
 ```go
-_ "github.com/harishiyer89/dbdump/internal/dumper/clickhouse"
-_ "github.com/harishiyer89/dbdump/internal/dumper/postgres"
+_ "github.com/littlebitlabs/dbdr/internal/dumper/clickhouse"
+_ "github.com/littlebitlabs/dbdr/internal/dumper/postgres"
 ```
 
 A blank import runs the package's `init` function and does nothing

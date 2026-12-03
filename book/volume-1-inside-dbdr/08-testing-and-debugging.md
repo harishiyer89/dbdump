@@ -11,15 +11,15 @@ went wrong when a dump misbehaves.
 
 ```
 $ go test ./...
-ok   github.com/harishiyer89/dbdump/cmd/dbdr                  0.426s
-?    github.com/harishiyer89/dbdump/internal/compress          [no test files]
-ok   github.com/harishiyer89/dbdump/internal/config            0.377s
-?    github.com/harishiyer89/dbdump/internal/dumper            [no test files]
-ok   github.com/harishiyer89/dbdump/internal/dumper/clickhouse 0.351s
-?    github.com/harishiyer89/dbdump/internal/dumper/mysql      [no test files]
-ok   github.com/harishiyer89/dbdump/internal/dumper/postgres   0.345s
-ok   github.com/harishiyer89/dbdump/internal/portable          0.380s
-ok   github.com/harishiyer89/dbdump/internal/schema            0.379s
+ok   github.com/littlebitlabs/dbdr/cmd/dbdr                  0.426s
+?    github.com/littlebitlabs/dbdr/internal/compress          [no test files]
+ok   github.com/littlebitlabs/dbdr/internal/config            0.377s
+?    github.com/littlebitlabs/dbdr/internal/dumper            [no test files]
+ok   github.com/littlebitlabs/dbdr/internal/dumper/clickhouse 0.351s
+?    github.com/littlebitlabs/dbdr/internal/dumper/mysql      [no test files]
+ok   github.com/littlebitlabs/dbdr/internal/dumper/postgres   0.345s
+ok   github.com/littlebitlabs/dbdr/internal/portable          0.380s
+ok   github.com/littlebitlabs/dbdr/internal/schema            0.379s
 ```
 
 | Package | What's tested |

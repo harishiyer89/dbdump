@@ -14,7 +14,7 @@ import (
 	ch "github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 
-	"github.com/harishiyer89/dbdump/internal/config"
+	"github.com/littlebitlabs/dbdr/internal/config"
 )
 
 // defaultFetchBatchSize is the row count per extraction chunk when

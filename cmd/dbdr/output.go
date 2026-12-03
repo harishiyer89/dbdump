@@ -3,8 +3,8 @@ package main
 import (
 	"io"
 
-	"github.com/harishiyer89/dbdump/internal/compress"
-	"github.com/harishiyer89/dbdump/internal/config"
+	"github.com/littlebitlabs/dbdr/internal/compress"
+	"github.com/littlebitlabs/dbdr/internal/config"
 )
 
 // openOutput creates the dump's output file at path, streaming through a

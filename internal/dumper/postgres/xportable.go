@@ -16,10 +16,10 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/harishiyer89/dbdump/internal/compress"
-	"github.com/harishiyer89/dbdump/internal/config"
-	"github.com/harishiyer89/dbdump/internal/portable"
-	"github.com/harishiyer89/dbdump/internal/schema"
+	"github.com/littlebitlabs/dbdr/internal/compress"
+	"github.com/littlebitlabs/dbdr/internal/config"
+	"github.com/littlebitlabs/dbdr/internal/portable"
+	"github.com/littlebitlabs/dbdr/internal/schema"
 )
 
 // bufSize is the buffer size portable-format output files are wrapped

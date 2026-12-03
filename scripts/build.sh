@@ -17,7 +17,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-MODULE="github.com/harishiyer89/dbdump"
+MODULE="github.com/littlebitlabs/dbdr"
 BIN_NAME="dbdr"
 OUT_DIR="${OUT_DIR:-dist}"
 

@@ -8,7 +8,7 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/harishiyer89/dbdump/internal/config"
+	"github.com/littlebitlabs/dbdr/internal/config"
 )
 
 // Bug 0008: every artifact is owner-only, whatever the umask.

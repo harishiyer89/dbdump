@@ -45,8 +45,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/harishiyer89/dbdump/internal/compress"
-	"github.com/harishiyer89/dbdump/internal/config"
+	"github.com/littlebitlabs/dbdr/internal/compress"
+	"github.com/littlebitlabs/dbdr/internal/config"
 )
 
 // maxNativeRanges bounds how many chunks a single table is split into,
@@ -346,7 +346,7 @@ func fetchRangeNative(ctx context.Context, conn *pgx.Conn, cfg *config.Config, e
 }
 
 // RestoreNative loads a binary-COPY-format data stream into
-// schema.table via COPY FROM STDIN, for `dbdump restore`. open is called
+// schema.table via COPY FROM STDIN, for `dbdr restore`. open is called
 // fresh for each retry attempt, so no seekable stream is required.
 func (d *Dumper) RestoreNative(ctx context.Context, cfg *config.Config, database, table string, open func() (io.ReadCloser, error)) error {
 	conn, err := d.ensureDB(ctx, database)

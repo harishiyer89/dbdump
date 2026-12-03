@@ -12,12 +12,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/harishiyer89/dbdump/internal/config"
-	"github.com/harishiyer89/dbdump/internal/dumper"
+	"github.com/littlebitlabs/dbdr/internal/config"
+	"github.com/littlebitlabs/dbdr/internal/dumper"
 
-	_ "github.com/harishiyer89/dbdump/internal/dumper/clickhouse"
-	_ "github.com/harishiyer89/dbdump/internal/dumper/mysql"
-	_ "github.com/harishiyer89/dbdump/internal/dumper/postgres"
+	_ "github.com/littlebitlabs/dbdr/internal/dumper/clickhouse"
+	_ "github.com/littlebitlabs/dbdr/internal/dumper/mysql"
+	_ "github.com/littlebitlabs/dbdr/internal/dumper/postgres"
 )
 
 func main() {

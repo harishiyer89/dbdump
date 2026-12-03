@@ -64,15 +64,16 @@ dbdr restore -e=postgres -un=postgres -s=shop.dbschema -d=shop.dbdata
 
 `dbdr` is short for **d**ata**b**ase **d**ump and **r**estore. Those two
 verbs are the whole program: everything in the source tree exists to
-serve one or the other. The repository is still called `dbdump`, the
-tool's first name, from when it only dumped. Once it could restore as
-well, the command was renamed to say both, and the repository kept its
-old name.
+serve one or the other. The tool's first name was `dbdump`, from when it
+only dumped. Once it could restore as well, the command was renamed to
+say both, and in time the repository followed: it is now
+[`littlebitlabs/dbdr`](https://github.com/littlebitlabs/dbdr), and the
+old `harishiyer89/dbdump` address redirects there.
 
 ## Install
 
 ```bash
-go install github.com/harishiyer89/dbdump/cmd/dbdr@latest
+go install github.com/littlebitlabs/dbdr/cmd/dbdr@latest
 ```
 
 or build from a checkout with `make build`, which puts the binary in

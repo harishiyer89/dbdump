@@ -26,7 +26,7 @@ import (
 	"io"
 	"math"
 
-	"github.com/harishiyer89/dbdump/internal/schema"
+	"github.com/littlebitlabs/dbdr/internal/schema"
 )
 
 // Writer streams tables and their rows in the portable format.

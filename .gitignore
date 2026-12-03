@@ -23,7 +23,7 @@ profile.cov
 # Build script output
 /dist/
 
-# dbdump output (default naming is dbdump_<timestamp>[_<database>].sql[.gz|.zip],
+# dbdr output (default naming is dbdr_<timestamp>[_<database>].sql[.gz|.zip],
 # or <database>_<timestamp>.sql for a single database) -- these can contain
 # real, potentially sensitive data and should never be committed.
 *.sql

@@ -17,8 +17,8 @@ import (
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 
-	"github.com/harishiyer89/dbdump/internal/compress"
-	"github.com/harishiyer89/dbdump/internal/config"
+	"github.com/littlebitlabs/dbdr/internal/compress"
+	"github.com/littlebitlabs/dbdr/internal/config"
 )
 
 // maxNativeRanges bounds how many chunks a single table is split into,
@@ -340,7 +340,7 @@ func fetchRangeNative(ctx context.Context, client *http.Client, cfg *config.Conf
 }
 
 // RestoreNative loads a Native-format data stream into database.table via
-// an HTTP INSERT, for `dbdump restore`. open is called fresh for each
+// an HTTP INSERT, for `dbdr restore`. open is called fresh for each
 // retry attempt (e.g. re-opening a zip archive entry), so no seekable
 // stream is required.
 func (d *Dumper) RestoreNative(ctx context.Context, cfg *config.Config, database, table string, open func() (io.ReadCloser, error)) error {

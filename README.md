@@ -921,7 +921,7 @@ The workflow then:
    which workflow run and commit produced each file:
 
    ```sh
-   gh attestation verify dbdr_v0.8.1_linux_amd64.tar.gz --repo harishiyer89/dbdump
+   gh attestation verify dbdr_v0.8.1_linux_amd64.tar.gz --repo littlebitlabs/dbdr
    sha256sum -c SHA256SUMS --ignore-missing
    ```
 

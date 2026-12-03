@@ -11,10 +11,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/harishiyer89/dbdump/internal/compress"
-	"github.com/harishiyer89/dbdump/internal/config"
-	"github.com/harishiyer89/dbdump/internal/dumper"
-	"github.com/harishiyer89/dbdump/internal/schema"
+	"github.com/littlebitlabs/dbdr/internal/compress"
+	"github.com/littlebitlabs/dbdr/internal/config"
+	"github.com/littlebitlabs/dbdr/internal/dumper"
+	"github.com/littlebitlabs/dbdr/internal/schema"
 )
 
 // restoreArgs holds the parsed flags for the `dbdr restore` subcommand.

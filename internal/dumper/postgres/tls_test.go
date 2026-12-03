@@ -3,7 +3,7 @@ package postgres
 import (
 	"testing"
 
-	"github.com/harishiyer89/dbdump/internal/config"
+	"github.com/littlebitlabs/dbdr/internal/config"
 )
 
 // Bug 0007: no silent plain-text fallback, and verification by default.

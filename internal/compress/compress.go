@@ -1,5 +1,5 @@
 // Package compress wraps an output file with a streaming gzip/zip
-// compressor, shared by the SQL output path (cmd/dbdump) and the
+// compressor, shared by the SQL output path (cmd/dbdr) and the
 // ClickHouse Native-format output path (internal/dumper/clickhouse),
 // both of which need the same "compress as written, not as a separate
 // pass afterward" behavior.
@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/harishiyer89/dbdump/internal/config"
+	"github.com/littlebitlabs/dbdr/internal/config"
 )
 
 // Open creates the output file at path and, if compression is requested,

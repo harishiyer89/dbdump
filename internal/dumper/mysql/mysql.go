@@ -7,9 +7,9 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/harishiyer89/dbdump/internal/config"
-	"github.com/harishiyer89/dbdump/internal/dumper"
-	"github.com/harishiyer89/dbdump/internal/schema"
+	"github.com/littlebitlabs/dbdr/internal/config"
+	"github.com/littlebitlabs/dbdr/internal/dumper"
+	"github.com/littlebitlabs/dbdr/internal/schema"
 )
 
 func init() {

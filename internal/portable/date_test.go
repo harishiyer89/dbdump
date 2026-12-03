@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/harishiyer89/dbdump/internal/schema"
+	"github.com/littlebitlabs/dbdr/internal/schema"
 )
 
 // Bug 0005: a date must round-trip as the same calendar date, whatever

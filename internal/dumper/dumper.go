@@ -8,8 +8,8 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/harishiyer89/dbdump/internal/config"
-	"github.com/harishiyer89/dbdump/internal/schema"
+	"github.com/littlebitlabs/dbdr/internal/config"
+	"github.com/littlebitlabs/dbdr/internal/schema"
 )
 
 // Dumper connects to a target database and writes a full schema+data dump.
@@ -47,7 +47,7 @@ type Dumper interface {
 
 	// ApplyPortableSchema renders db (deserialized from a
 	// --format=portable schema file) into this backend's own DDL and
-	// applies it via Exec, for `dbdump restore`. This is the
+	// applies it via Exec, for `dbdr restore`. This is the
 	// destination-specific half of the pair above -- whichever backend
 	// -dt selects at restore time.
 	ApplyPortableSchema(ctx context.Context, cfg *config.Config, db *schema.Database) error
@@ -55,7 +55,7 @@ type Dumper interface {
 	// LoadPortableData reads the engine-neutral binary row format from r
 	// and bulk-loads it via this backend's own fast native insert API
 	// (pgx.CopyFrom / clickhouse-go batch.Append -- not SQL text), for
-	// `dbdump restore`. This is what keeps --format=portable close to
+	// `dbdr restore`. This is what keeps --format=portable close to
 	// --format=native speed despite being cross-engine.
 	LoadPortableData(ctx context.Context, cfg *config.Config, r io.Reader) error
 
@@ -71,12 +71,12 @@ type Dumper interface {
 	// --schema-only SQL dump. Returns the entry names written.
 	DumpNative(ctx context.Context, zipPath string, cfg *config.Config) ([]string, error)
 
-	// Exec runs a single DDL/DML statement. Used by `dbdump restore` to
+	// Exec runs a single DDL/DML statement. Used by `dbdr restore` to
 	// replay a schema.sql's CREATE statements.
 	Exec(ctx context.Context, statement string) error
 
 	// RestoreNative loads a Native-format data stream (as produced by
-	// DumpNative) into database.table, for `dbdump restore`. open is
+	// DumpNative) into database.table, for `dbdr restore`. open is
 	// called fresh for each retry attempt rather than passing a single
 	// io.Reader, so the caller doesn't need to provide a seekable stream
 	// -- a plain file path or a zip archive entry can each be reopened
@@ -84,7 +84,7 @@ type Dumper interface {
 	RestoreNative(ctx context.Context, cfg *config.Config, database, table string, open func() (io.ReadCloser, error)) error
 
 	// Finalize runs once, after schema and data have both been loaded, at
-	// the end of `dbdump restore`. Most backends have nothing to do here.
+	// the end of `dbdr restore`. Most backends have nothing to do here.
 	// Postgres uses it to REFRESH any materialized views that were
 	// created WITH NO DATA, since those can't be populated via
 	// RestoreNative (COPY is rejected against a materialized view) and

@@ -7,8 +7,8 @@ import (
 	"os"
 	"strings"
 
-	"github.com/harishiyer89/dbdump/internal/config"
-	"github.com/harishiyer89/dbdump/internal/dumper"
+	"github.com/littlebitlabs/dbdr/internal/config"
+	"github.com/littlebitlabs/dbdr/internal/dumper"
 )
 
 // listDatabasesArgs holds the parsed flags for the `dbdr list-databases`
