@@ -1,0 +1,36 @@
+name: Feature request
+description: Something dbdr should do but doesn't.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What are you trying to do, and where does dbdr get in the way? Describe the problem before the solution.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you'd like
+      description: The behaviour or flag you have in mind, with an example command if you can.
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What you do today instead
+  - type: dropdown
+    id: engine
+    attributes:
+      label: Engine(s)
+      multiple: true
+      options:
+        - ClickHouse
+        - Postgres
+        - MySQL
+        - Not engine-specific
+  - type: checkboxes
+    id: contribute
+    attributes:
+      label: Contributing
+      options:
+        - label: I'd like to work on this myself (see CONTRIBUTING.md and book Volume I first).

@@ -1,0 +1,91 @@
+name: Bug report
+description: dbdr did something wrong, or failed where it should have worked.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time. **Don't paste passwords, connection
+        strings with credentials, or real data.** If this is a security
+        problem, stop here and report it privately instead (see SECURITY.md).
+  - type: input
+    id: version
+    attributes:
+      label: dbdr version
+      description: Output of `dbdr --version`.
+      placeholder: dbdr v0.9.1 (commit 212aa3d, built 2026-12-03T01:25:20Z)
+    validations:
+      required: true
+  - type: dropdown
+    id: engine
+    attributes:
+      label: Engine(s) involved
+      multiple: true
+      options:
+        - ClickHouse
+        - Postgres
+        - MySQL
+    validations:
+      required: true
+  - type: input
+    id: server-version
+    attributes:
+      label: Server version(s)
+      description: e.g. `SELECT version()` on each server involved.
+      placeholder: ClickHouse 26.10.4, Postgres 17.10
+    validations:
+      required: true
+  - type: dropdown
+    id: operation
+    attributes:
+      label: What were you doing?
+      options:
+        - dump, --format=sql
+        - dump, --format=native
+        - dump, --format=portable
+        - restore
+        - list-databases
+        - other
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Linux
+        - macOS
+        - Windows
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command
+      description: The full command line, with secrets removed.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: schema
+    attributes:
+      label: Smallest schema that shows it
+      description: |
+        The CREATE statements (and a few rows, if data matters) that reproduce
+        the problem. If it happens with the book's shop fixture
+        (book/volume-1-inside-dbdr/shop-database.sql), just say so.
+      render: sql
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened
+      description: Include the `warning:` and error lines from standard error.
+      render: text
+    validations:
+      required: true

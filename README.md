@@ -929,3 +929,10 @@ For a dry run, start the workflow by hand from the Actions tab (Release,
 then Run workflow) on any branch. It runs the same checks and build and
 keeps the files as a workflow artifact for 14 days, but it publishes
 nothing.
+
+## Contributing and security
+
+Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md), and
+the [Code of Conduct](CODE_OF_CONDUCT.md). Report security problems
+privately, as [SECURITY.md](SECURITY.md) describes, never in a public
+issue.
