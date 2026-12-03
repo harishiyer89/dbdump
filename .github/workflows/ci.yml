@@ -7,6 +7,10 @@ on:
   # The release workflow calls this one, so a release is only built from a
   # commit that passes the same checks.
   workflow_call:
+  # Weekly, so a new advisory against an unchanged main turns CI red
+  # within a week even when nobody pushes (bug 0009).
+  schedule:
+    - cron: '0 6 * * 1' # Mondays 06:00 UTC
 
 # Least privilege: the jobs only read the repository.
 permissions:
@@ -35,6 +39,21 @@ jobs:
         run: go test -race ./...
       - name: go build
         run: go build ./...
+
+  govulncheck:
+    name: govulncheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      # Source mode, with the toolchain go.mod names. Fails on any
+      # vulnerability that dbdr's code actually calls (bug 0009).
+      - name: govulncheck (source)
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
 
   integration:
     name: integration (shop fixture round trips)

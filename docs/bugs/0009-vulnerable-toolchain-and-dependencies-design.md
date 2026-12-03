@@ -120,3 +120,12 @@ a monthly check: compare `toolchain` in `go.mod` with
 - **A new advisory with no fix yet** would block releases. The way out
   is govulncheck's documented exclusion (a reviewed `-show` / ignore
   list), recorded as its own `docs/bugs` entry. Never disable the job.
+
+## Implementation note
+
+Step 1 said the `go` line would stay at 1.25.3. It couldn't:
+`go.opentelemetry.io/otel` v1.47.0, the "fixed in" version, requires
+go 1.26.0, and so do `clickhouse-go/v2` v2.52.0 and the current
+`golang.org/x/*` modules. `go mod tidy` raised the line to `go 1.26.0`.
+Go 1.25 is no longer supported, so this keeps to the goal: `go install`
+now needs Go 1.26 or newer, which is what the README already asks for.

@@ -11,7 +11,7 @@ by itself: apply them by hand, then re-apply after editing one.
 
 | File | Applies to | Rules | Bypass |
 |---|---|---|---|
-| `main.json` | the default branch | no deletion, no force-push, linear history, CI checks `vet, test, build` and `integration (shop fixture round trips)` must have passed on the commit | none |
+| `main.json` | the default branch | no deletion, no force-push, linear history, CI checks `vet, test, build`, `integration (shop fixture round trips)` and `govulncheck` must have passed on the commit | none |
 | `dev.json` | `dev` | no deletion, no force-push | none |
 | `tags-immutable.json` | `refs/tags/v*` | no deletion, no update, no force-push | none |
 | `tags-create.json` | `refs/tags/v*` | creation blocked | repository admins |

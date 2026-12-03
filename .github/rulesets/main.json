@@ -34,6 +34,10 @@
           {
             "context": "integration (shop fixture round trips)",
             "integration_id": 15368
+          },
+          {
+            "context": "govulncheck",
+            "integration_id": 15368
           }
         ]
       }

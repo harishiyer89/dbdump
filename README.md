@@ -28,6 +28,21 @@ Labs website:
 
 The Markdown source of the book lives in [`book/`](book/README.md).
 
+## Install
+
+Prefer the binaries on the
+[releases page](https://github.com/littlebitlabs/dbdr/releases). Each
+release is built with a supported Go and scanned with `govulncheck`
+before it's published, and every asset carries signed build provenance:
+
+```
+gh attestation verify dbdr_<version>_<os>_<arch>.tar.gz --repo littlebitlabs/dbdr
+```
+
+`go install github.com/littlebitlabs/dbdr/cmd/dbdr@latest` also works,
+but it builds with your own Go, so your Go decides which standard-library
+fixes the binary gets. Use a supported Go release (one of the two newest).
+
 ## Usage
 
 ```
